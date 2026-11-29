@@ -23,10 +23,26 @@ Aturan kunci (dari blueprint):
   4. Retry tidak boleh menggandakan: idempotency_key unik, diturunkan
      dari task_id + jenis tindakan + penerima, BUKAN dari waktu.
 
+V1 (0.2.0): perintah grup Telegram (lihat "Perintah grup Telegram (V1)"
+di README). Perintah di grup hanya membuat dan memeriksa tugas;
+persetujuan TETAP tidak ada di grup.
+
+V2 (0.3.0): satu bot per peran untuk PENGIRIMAN ke grup (lihat
+"Satu bot per peran (V2)" di README). Jawaban Muse di grup tampil
+sebagai pesan dari bot peran itu (mis. bot Agen Ketua, bot Agen
+Bendahara), BUKAN dari akun pribadi pejabat (@r4ndy20 /
+@randy_jeksen — akun itu tidak pernah dipakai untuk mengirim).
+PENERIMAAN perintah tetap lewat SATU bot utama (webhook yang sama),
+supaya satu perintah tidak diproses dua kali.
+
 KEAMANAN:
-  * Token bot Telegram HANYA dari env var TELEGRAM_BOT_TOKEN.
+  * Token bot Telegram HANYA dari env var. Bot utama:
+    TELEGRAM_BOT_TOKEN. Bot per peran (V2, opsional):
+    TELEGRAM_BOT_TOKEN_KETUA, TELEGRAM_BOT_TOKEN_BENDAHARA,
+    TELEGRAM_BOT_TOKEN_SEKRETARIS, TELEGRAM_BOT_TOKEN_TEKNIS.
     Jangan pernah menulis token di kode, file .env yang di-commit,
-    chat, atau log.
+    chat, atau log. Nilai token tidak pernah dicatat di audit log;
+    yang dicatat hanya NAMA bot yang dipakai (mis. "ketua").
   * Kunci API per agen HANYA dari env var API_KEYS_JSON
     (mis. {"ketua": "kunci-...", "bendahara": "kunci-..."}),
     disetel di Railway Variables.
@@ -65,13 +81,23 @@ if _db_url.startswith("sqlite:///"):
 
 GROUP_CHAT_ID = int(os.environ.get("GROUP_CHAT_ID", "-1005912772593"))
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+# V2: token bot per peran (opsional). Setiap peran boleh punya bot
+# sendiri untuk PENGIRIMAN ke grup, supaya jawaban Muse tampil
+# sebagai pesan dari bot peran itu. Kalau token per peran tidak
+# disetel, pengiriman jatuh kembali ke bot utama di atas.
+ROLE_BOT_TOKENS = {
+    "ketua": os.environ.get("TELEGRAM_BOT_TOKEN_KETUA", ""),
+    "bendahara": os.environ.get("TELEGRAM_BOT_TOKEN_BENDAHARA", ""),
+    "sekretaris": os.environ.get("TELEGRAM_BOT_TOKEN_SEKRETARIS", ""),
+    "teknis": os.environ.get("TELEGRAM_BOT_TOKEN_TEKNIS", ""),
+}
 try:
     API_KEYS = json.loads(os.environ.get("API_KEYS_JSON", "{}"))
 except json.JSONDecodeError:
     API_KEYS = {}
 
 PROJECT_NAME = "MINA SIRKULAR berbasis BSF"
-VERSION = "0.1.0-mvp"
+VERSION = "0.3.0-v2"
 
 # Peran MVP. Sekretaris dan Teknis sengaja non-aktif sampai
 # pejabatnya ditunjuk (nama + @username + telegram_user_id).
@@ -157,6 +183,14 @@ CREATE TABLE IF NOT EXISTS audit_log (
     actor TEXT NOT NULL,
     event TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_commands (
+    telegram_message_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    sender_id INTEGER,
+    command TEXT NOT NULL,
+    task_id TEXT,
     created_at TEXT NOT NULL
 );
 """
@@ -273,6 +307,53 @@ def get_official(conn, role: str):
     return dict(row) if row else None
 
 
+def get_official_by_user_id(conn, telegram_user_id: int | None):
+    """Cari pejabat aktif berdasarkan telegram_user_id pengirim."""
+    if telegram_user_id is None:
+        return None
+    row = conn.execute(
+        "SELECT * FROM officials WHERE telegram_user_id = ?",
+        (telegram_user_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def create_task_record(conn, from_role: str, to_role: str, type_: str,
+                       instruction: str, payload: dict | None):
+    """Buat satu tugas dan catat audit. Dipakai POST /tasks dan
+    perintah grup V1, supaya aturannya sama di kedua jalur."""
+    task_id = f"T-{uuid.uuid4().hex[:6].upper()}"
+    phash = payload_hash_of(payload) if payload else None
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO tasks (task_id, from_role, to_role, type, instruction,"
+        " context_refs, deadline, status, payload_hash, created_at)"
+        " VALUES (?, ?, ?, ?, ?, '[]', NULL, 'open', ?, ?)",
+        (task_id, from_role, to_role, type_, instruction, phash, now),
+    )
+    audit(conn, task_id, from_role, "task_created",
+          {"to_role": to_role, "type": type_})
+    return task_id, phash
+
+
+# Perintah grup V1. Persetujuan sengaja TIDAK ada di daftar ini:
+# tidak ada /setuju, /tolak, /approve, atau perintah persetujuan
+# lain di grup. Persetujuan hanya lewat POST /approvals dari
+# Muse pejabat di chat pribadi.
+GROUP_HELP_TEXT = (
+    "Perintah grup MINA SIRKULAR:\n"
+    "/tugas <peran> <instruksi> - buat tugas untuk peran lain\n"
+    "/status <task_id> - lihat status tugas\n"
+    "/laporan - Ketua minta rekap ke Bendahara\n"
+    "/bantuan - daftar perintah ini\n"
+    "\n"
+    "Balasan dikirim oleh bot peran pengirim (V2). "
+    "Persetujuan TIDAK dilakukan di grup. Persetujuan hanya lewat "
+    "Muse pejabat di chat pribadi, via POST /approvals."
+)
+GROUP_ROLES = ("ketua", "bendahara", "sekretaris", "teknis")
+
+
 def check_api_key(role: str, api_key: str | None) -> None:
     """Jika API_KEYS_JSON disetel, kunci per peran wajib cocok.
     Jika belum disetel (pengembangan lokal), polling diizinkan
@@ -308,20 +389,64 @@ def check_permission(conn, permission_ref: str | None, owner_role: str) -> dict 
 # Telegram (hanya lewat Bot API, token dari env var)
 # ---------------------------------------------------------------------------
 
-async def send_telegram_message(chat_id: int, text: str) -> dict | None:
-    """Kirim pesan ke Telegram. Tanpa token, kembalikan None dan
-    jangan pernah gagalkan request utama karena Telegram."""
-    if not TELEGRAM_BOT_TOKEN:
-        print("WARNING: TELEGRAM_BOT_TOKEN belum disetel; pesan tidak dikirim.")
+def token_for_role(role: str | None) -> tuple[str, str | None]:
+    """Pilih token bot untuk mengirim sebagai peran tertentu.
+
+    Kembalikan (token, bot_role). bot_role adalah nama bot yang
+    dipakai ("ketua", "bendahara", "sekretaris", "teknis", atau
+    "main" untuk bot utama). Kalau token per peran tidak disetel,
+    jatuh kembali ke bot utama. Kalau keduanya kosong, kembalikan
+    ("", None). Nilai token TIDAK PERNAH dicatat / di-log di sini.
+    """
+    if role:
+        per_role = ROLE_BOT_TOKENS.get(role, "")
+        if per_role:
+            return per_role, role
+    if TELEGRAM_BOT_TOKEN:
+        return TELEGRAM_BOT_TOKEN, "main"
+    return "", None
+
+
+def bot_role_for(role: str | None) -> str | None:
+    """Nama bot yang akan dipakai untuk peran itu, tanpa tokennya."""
+    return token_for_role(role)[1]
+
+
+def bots_configured() -> dict:
+    """Per peran, hanya apakah tokennya disetel (true/false).
+    TIDAK PERNAH mengembalikan nilai token."""
+    return {
+        "ketua": bool(ROLE_BOT_TOKENS.get("ketua")),
+        "bendahara": bool(ROLE_BOT_TOKENS.get("bendahara")),
+        "sekretaris": bool(ROLE_BOT_TOKENS.get("sekretaris")),
+        "teknis": bool(ROLE_BOT_TOKENS.get("teknis")),
+        "main": bool(TELEGRAM_BOT_TOKEN),
+    }
+
+
+async def send_telegram_message(chat_id: int, text: str,
+                                role: str | None = None) -> dict | None:
+    """Kirim pesan ke Telegram sebagai bot peran `role` (V2).
+
+    Kalau token bot peran itu disetel, pesan dikirim lewat bot
+    peran itu, sehingga di grup tampil sebagai pesan dari bot
+    peran itu. Kalau tidak disetel, jatuh kembali ke bot utama.
+    Tanpa token sama sekali, kembalikan None dan jangan pernah
+    gagalkan request utama karena Telegram.
+    """
+    token, bot_role = token_for_role(role)
+    if not token:
+        print("WARNING: tidak ada token bot; pesan tidak dikirim.")
         return None
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.post(url, json={"chat_id": chat_id, "text": text})
             resp.raise_for_status()
             return resp.json()
     except Exception as exc:  # noqa: BLE001 - kirim ulang ditangani idempotency
-        print(f"WARNING: gagal kirim Telegram: {exc}")
+        # Log hanya nama botnya, BUKAN tokennya.
+        print(f"WARNING: gagal kirim Telegram via bot {bot_role}: {exc}")
         return None
 
 
@@ -339,7 +464,8 @@ def on_startup() -> None:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "project": PROJECT_NAME, "version": VERSION}
+    return {"status": "ok", "project": PROJECT_NAME, "version": VERSION,
+            "bots": bots_configured()}
 
 
 @app.post("/tasks", status_code=201)
@@ -494,6 +620,9 @@ async def create_approval(body: ApprovalCreate):
                     "idempotency_key": key}
 
         # Eksekusi MVP: kirim ringkasan ke grup Telegram.
+        # V2: dikirim oleh bot peran penyetuju, supaya di grup tampil
+        # sebagai pesan dari bot peran itu (mis. bot Agen Bendahara).
+        # Kalau token bot peran itu belum disetel, jatuh ke bot utama.
         # Tindakan nyata (mis. mencatat Buku Kas) TIDAK dilakukan di
         # sini pada MVP — bridge hanya meneruskan pesan; pencatatan
         # tetap menunggu V1 dan tetap dicatat di audit log.
@@ -501,7 +630,8 @@ async def create_approval(body: ApprovalCreate):
             f"[{task['task_id']}] {body.action_type} disetujui oleh "
             f"{body.approver_role}. Penerima: {recipient}."
         )
-        sent = await send_telegram_message(GROUP_CHAT_ID, text)
+        sent = await send_telegram_message(
+            GROUP_CHAT_ID, text, role=body.approver_role)
         result = "sent" if sent else "telegram_unavailable_token_not_set"
         telegram_message_id = None
         if sent and isinstance(sent.get("result"), dict):
@@ -519,7 +649,8 @@ async def create_approval(body: ApprovalCreate):
             "UPDATE tasks SET status = 'done' WHERE task_id = ?", (body.task_id,)
         )
         audit(conn, body.task_id, body.approver_role, "executed",
-              {"execution_id": execution_id, "idempotency_key": key, "result": result})
+              {"execution_id": execution_id, "idempotency_key": key, "result": result,
+               "bot_role": bot_role_for(body.approver_role)})
         conn.commit()
         return {"approval_id": approval_id, "decision": "approve",
                 "executed": True, "duplicate": False,
@@ -584,14 +715,31 @@ async def telegram_webhook(request: Request):
     - Pesan dari pengirim yang tidak terdaftar: diabaikan + dicatat.
     - Pesan dari chat selain grup MINA SIRKULAR: diabaikan,
       KECUALI DM yang sedang ditangani sebagai TODO di bawah.
+    - V1: perintah grup (/) dari pejabat aktif di grup resmi
+      diproses di sini, sebelum pencatatan pesan biasa. Perintah
+      TIDAK pernah menjadi persetujuan: tidak ada perintah
+      /setuju, /tolak, atau /approve di grup.
+    Webhook selalu mengembalikan {"ok": true, ...}, bahkan saat
+    perintah salah format: kesalahannya dijelaskan lewat balasan
+    di grup, bukan sebagai HTTP error.
     """
-    update = await request.json()
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True, "ignored": "invalid_json"}
+    if not isinstance(update, dict):
+        return {"ok": True, "ignored": "invalid_update"}
+
     message = update.get("message") or update.get("my_chat_member") or {}
-    chat = message.get("chat", {}) if isinstance(message, dict) else {}
-    sender = message.get("from", {}) if isinstance(message, dict) else {}
+    if not isinstance(message, dict):
+        return {"ok": True, "ignored": "invalid_message"}
+    chat = message.get("chat", {}) if isinstance(message.get("chat"), dict) else {}
+    sender = message.get("from", {}) if isinstance(message.get("from"), dict) else {}
     sender_id = sender.get("id")
     chat_id = chat.get("id")
     chat_type = chat.get("type")
+    text = message.get("text") or ""
+    message_id = message.get("message_id")
 
     conn = get_conn()
     try:
@@ -603,12 +751,10 @@ async def telegram_webhook(request: Request):
             return {"ok": True, "ignored": "wrong_group"}
 
         # Pengirim harus pejabat terdaftar (atau bot itu sendiri).
+        sender_official = None
         if sender_id is not None:
-            known = conn.execute(
-                "SELECT role FROM officials WHERE telegram_user_id = ?",
-                (sender_id,),
-            ).fetchone()
-            if not known:
+            sender_official = get_official_by_user_id(conn, sender_id)
+            if not sender_official:
                 audit(conn, None, "bridge", "telegram_ignored_unregistered_sender",
                       {"sender_id": sender_id, "chat_id": chat_id})
                 conn.commit()
@@ -622,9 +768,150 @@ async def telegram_webhook(request: Request):
         # sebagai persetujuan yang sah.
         if chat_type == "private":
             audit(conn, None, "bridge", "dm_received_todo_approval_card",
-                  {"sender_id": sender_id, "text": (message.get("text") or "")[:200]})
+                  {"sender_id": sender_id, "text": text[:200]})
             conn.commit()
             return {"ok": True, "todo": "dm_approval_card_not_implemented"}
+
+        # --- Perintah grup V1 -------------------------------------------
+        # Hanya untuk pesan teks berawalan "/" di grup resmi, dari
+        # pejabat AKTIF. Pesan biasa tetap dicatat seperti sebelumnya.
+        if chat_type in ("group", "supergroup") and text.strip().startswith("/"):
+            if not sender_official or not sender_official.get("active"):
+                audit(conn, None, "bridge", "telegram_ignored_inactive_sender",
+                      {"sender_id": sender_id, "chat_id": chat_id})
+                conn.commit()
+                return {"ok": True, "ignored": "inactive_sender"}
+
+            # Idempotensi: Telegram bisa mengirim ulang update yang
+            # sama. Jika message_id ini sudah diproses, jangan buat
+            # tugas kedua.
+            existing_cmd = None
+            if message_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM group_commands"
+                    " WHERE telegram_message_id = ? AND chat_id = ?",
+                    (message_id, chat_id),
+                ).fetchone()
+                existing_cmd = dict(row) if row else None
+            if existing_cmd:
+                audit(conn, existing_cmd.get("task_id"), "bridge",
+                      "group_command_duplicate_ignored",
+                      {"telegram_message_id": message_id, "chat_id": chat_id,
+                       "command": existing_cmd.get("command")})
+                conn.commit()
+                if existing_cmd.get("task_id"):
+                    # V2: balasan duplikat dari bot peran pengirim.
+                    await send_telegram_message(
+                        GROUP_CHAT_ID,
+                        f"Tugas {existing_cmd['task_id']} sudah dibuat sebelumnya"
+                        " (pesan duplikat diabaikan).",
+                        role=sender_official["role"] if sender_official else None)
+                return {"ok": True, "duplicate": True}
+
+            # Parse: /perintah[@namabot] argumen...
+            first, _, rest = text.strip().partition(" ")
+            command = first[1:].split("@")[0].lower()
+            args = rest.strip()
+            sender_role = sender_official["role"]
+            task_id = None
+            reply = None
+            event = "group_command_received"
+
+            if command in ("bantuan", "help"):
+                reply = GROUP_HELP_TEXT
+            elif command == "tugas":
+                parts = args.split(None, 1)
+                if len(parts) < 2 or not parts[1].strip():
+                    reply = ("Format: /tugas <peran> <instruksi>. Contoh: "
+                             "/tugas bendahara Siapkan rekap pengeluaran.")
+                else:
+                    target_role = parts[0].lower()
+                    instruction = parts[1].strip()
+                    if target_role not in GROUP_ROLES:
+                        reply = (f"Peran tujuan tidak dikenal: {target_role}. "
+                                 "Peran: ketua, bendahara, sekretaris, teknis.")
+                    else:
+                        target = get_official(conn, target_role)
+                        if not target or not target["active"]:
+                            reply = (f"Peran {target_role} belum aktif / belum "
+                                     "ditunjuk, tugas tidak dibuat.")
+                        else:
+                            payload = {"judul": instruction[:80],
+                                       "perintah_grup": True,
+                                       "telegram_message_id": message_id,
+                                       "telegram_chat_id": chat_id}
+                            task_id, _ = create_task_record(
+                                conn, sender_role, target_role,
+                                "perintah_grup", instruction, payload)
+                            short = instruction if len(instruction) <= 100 \
+                                else instruction[:97] + "..."
+                            reply = (f"Tugas {task_id} dibuat: {sender_role} -> "
+                                     f"{target_role} - {short}. Agen {target_role} "
+                                     "akan memeriksa di bridge.")
+            elif command == "status":
+                wanted = args.split(None, 1)[0] if args else ""
+                if not wanted:
+                    reply = "Format: /status <task_id>. Contoh: /status T-ABC123"
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM tasks WHERE task_id = ?", (wanted,)
+                    ).fetchone()
+                    if not row:
+                        reply = f"Tugas {wanted} tidak ditemukan."
+                    else:
+                        t = dict(row)
+                        task_id = t["task_id"]
+                        reply = (f"Tugas {t['task_id']}: {t['from_role']} -> "
+                                 f"{t['to_role']} | {t['type']} | status: "
+                                 f"{t['status']}")
+                        if t.get("result_text"):
+                            reply += f"\nHasil: {t['result_text'][:300]}"
+            elif command == "laporan":
+                if sender_role != "ketua":
+                    reply = "Perintah /laporan hanya untuk Ketua di MVP ini."
+                else:
+                    target = get_official(conn, "bendahara")
+                    if not target or not target["active"]:
+                        reply = ("Peran bendahara belum aktif / belum ditunjuk, "
+                                 "tugas tidak dibuat.")
+                    else:
+                        payload = {"judul": "Laporan kemajuan"}
+                        task_id, _ = create_task_record(
+                            conn, "ketua", "bendahara", "siapkan_bahan_laporan",
+                            "Siapkan rekap kemajuan dan pengeluaran periode "
+                            "berjalan untuk laporan Ketua", payload)
+                        reply = (f"Tugas {task_id} dibuat: ketua -> bendahara - "
+                                 "Siapkan rekap kemajuan dan pengeluaran periode "
+                                 "berjalan untuk laporan Ketua. Agen bendahara "
+                                 "akan memeriksa di bridge.")
+            else:
+                # Termasuk /setuju, /tolak, /approve: sengaja tidak ada
+                # perintah persetujuan di grup.
+                event = "group_command_unknown"
+                reply = ("Perintah tidak dikenal. Ketik /bantuan untuk "
+                         "daftar perintah.")
+
+            audit(conn, task_id, "bridge", event,
+                  {"command": command, "sender_role": sender_role,
+                   "sender_id": sender_id, "telegram_message_id": message_id,
+                   "bot_role": bot_role_for(sender_role)})
+            if message_id is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO group_commands"
+                    " (telegram_message_id, chat_id, sender_id, command, task_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (message_id, chat_id, sender_id, command, task_id,
+                     datetime.now(timezone.utc).isoformat()),
+                )
+            conn.commit()
+            if reply:
+                # V2: balasan perintah grup dikirim oleh bot peran
+                # pengirim, supaya di grup tampil sebagai pesan dari
+                # bot peran itu (mis. Ketua kirim /tugas, konfirmasi
+                # datang dari bot Agen Ketua).
+                await send_telegram_message(
+                    GROUP_CHAT_ID, reply, role=sender_role)
+            return {"ok": True, "command": command, "task_id": task_id}
 
         audit(conn, None, "bridge", "telegram_message_received",
               {"chat_id": chat_id, "sender_id": sender_id})

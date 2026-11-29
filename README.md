@@ -52,7 +52,7 @@ bagian "Menambah Sekretaris / Teknis" di bawah).
 
 | File | Isi |
 |---|---|
-| `main.py` | Aplikasi FastAPI + SQLite (`data/bridge.db`). 6 tabel: `officials`, `tasks`, `approvals`, `permissions`, `executions`, `audit_log`. |
+| `main.py` | Aplikasi FastAPI + SQLite (`data/bridge.db`). 7 tabel: `officials`, `tasks`, `approvals`, `permissions`, `executions`, `audit_log`, `group_commands` (V1). |
 | `requirements.txt` | `fastapi`, `uvicorn`, `httpx` (untuk Telegram Bot API), `pydantic`. |
 | `railway.json` | Konfigurasi deploy Railway, healthcheck di `/health`. |
 | `Procfile` | Perintah start: `uvicorn main:app --host 0.0.0.0 --port $PORT`. |
@@ -63,14 +63,14 @@ bagian "Menambah Sekretaris / Teknis" di bawah).
 
 | Endpoint | Guna |
 |---|---|
-| `GET /health` | Cek hidup. |
+| `GET /health` | Cek hidup. Mengembalikan `version` dan `bots` (per peran, hanya `true`/`false` apakah tokennya disetel — nilai token tidak pernah dikembalikan). |
 | `POST /tasks` | Buat tugas baru (pengirim dan penerima harus peran aktif). |
 | `GET /tasks?to={role}&status=open` | Agen polling tugas untuk perannya. Header `X-API-Key` wajib jika `API_KEYS_JSON` disetel. |
 | `POST /tasks/{id}/result` | Agen menyerahkan hasil (`awaiting_approval` / `done` / `failed`). |
 | `POST /approvals` | Pejabat menyetujui / menolak / mengembalikan. Memeriksa `telegram_user_id` cocok dengan peran, `payload_hash` cocok dengan tugas, dan `permission_ref` masih berlaku. Jika disetujui, eksekusi dicek idempotensinya dulu. |
 | `POST /permissions` | Buat izin `one_time` atau `routine`. |
 | `DELETE /permissions/{id}` | Cabut izin (baris tidak dihapus, hanya ditandai `revoked_at`). |
-| `POST /telegram/webhook` | Terima update Bot API. Abaikan pengirim tidak terdaftar dan chat selain grup resmi. |
+| `POST /telegram/webhook` | Terima update Bot API. Abaikan pengirim tidak terdaftar dan chat selain grup resmi. V1: proses perintah grup (`/bantuan`, `/tugas`, `/status`, `/laporan`) dari pejabat aktif, dengan idempotensi per `telegram_message_id`. |
 | `GET /audit?task_id={id}` | Lihat riwayat satu tugas (atau 100 entri terakhir). |
 
 ## Deploy ke Railway
@@ -94,7 +94,13 @@ Railway sebelum berkomitmen.
 4. **Isi Variables** di Railway (Project > Variables). Jangan tulis
    di kode atau di chat:
    - `TELEGRAM_BOT_TOKEN` — token baru dari BotFather (lihat
-     "Keamanan" di bawah).
+     "Keamanan" di bawah). Bot utama ini menerima perintah grup.
+   - `TELEGRAM_BOT_TOKEN_KETUA` dan `TELEGRAM_BOT_TOKEN_BENDAHARA`
+     — token bot per peran (V2, lihat "Satu bot per peran (V2)" di
+     bawah). Opsional: kalau kosong, pengiriman jatuh ke bot utama.
+   - `TELEGRAM_BOT_TOKEN_SEKRETARIS` dan
+     `TELEGRAM_BOT_TOKEN_TEKNIS` — placeholder sampai perannya
+     ditunjuk.
    - `GROUP_CHAT_ID` — `-1005912772593` (sudah benar untuk grup ini).
    - `API_KEYS_JSON` — contoh:
      `{"ketua": "isi-kunci-acak-ketua", "bendahara": "isi-kunci-acak-bendahara"}`
@@ -186,6 +192,157 @@ Catatan: langkah 6 pada MVP hanya mengirim ringkasan ke grup Telegram.
 Pencatatan Buku Kas yang sebenarnya **belum** dilakukan otomatis oleh
 bridge — itu pekerjaan V1 (lihat TODO).
 
+## Perintah grup Telegram (V1)
+
+Mulai versi `0.2.0-v1`, anggota grup bisa memberi perintah ke bridge
+langsung dari grup **MINA SIRKULAR**. Perintah hanya membuat dan
+memeriksa tugas — **persetujuan tidak pernah dilakukan di grup**.
+
+### Daftar perintah
+
+| Perintah | Siapa boleh | Contoh | Hasil |
+|---|---|---|---|
+| `/bantuan` atau `/help` | Pejabat aktif mana pun | `/bantuan` | Bot membalas daftar perintah |
+| `/tugas <peran> <instruksi>` | Pejabat aktif mana pun | `/tugas bendahara Siapkan rekap pengeluaran` | Tugas baru dibuat dari pengirim ke peran tujuan, `type` `perintah_grup` |
+| `/status <task_id>` | Pejabat aktif mana pun | `/status T-ABC123` | Bot membalas `from -> to`, `type`, `status`, dan hasil (maks. 300 karakter) |
+| `/laporan` | Hanya Ketua | `/laporan` | Tugas `ketua -> bendahara`, `type` `siapkan_bahan_laporan`, instruksi "Siapkan rekap kemajuan dan pengeluaran periode berjalan untuk laporan Ketua" |
+
+Perintah juga bisa ditulis dengan nama bot di belakangnya, misalnya
+`/tugas@nama_bot bendahara Siapkan rekap` — akhiran `@nama_bot`
+diabaikan.
+
+### Aturan yang berlaku
+
+- **Hanya di grup resmi.** Perintah di grup lain diabaikan dan dicatat
+  sebagai `telegram_ignored_wrong_group`.
+- **Hanya dari pejabat aktif yang terdaftar.** Perintah dari pengirim
+  yang tidak terdaftar diabaikan (`telegram_ignored_unregistered_sender`).
+  Perintah ke peran yang belum aktif (Sekretaris / Teknis sampai
+  ditunjuk) ditolak dengan balasan yang menyebut peran itu belum aktif.
+- **`/laporan` hanya untuk Ketua.** Kalau Bendahara (atau peran lain)
+  mengirimnya, bot membalas bahwa perintah itu hanya untuk Ketua.
+- **Perintah tidak dikenal** (termasuk `/setuju`, `/tolak`, `/approve`)
+  dibalas: "Perintah tidak dikenal. Ketik /bantuan untuk daftar
+  perintah." dan dicatat sebagai `group_command_unknown`.
+- **Pesan biasa** (bukan perintah) tetap dicatat sebagai
+  `telegram_message_received` dan tidak membuat tugas.
+- **Idempotensi.** Telegram bisa mengirim ulang update yang sama.
+  Bridge menyimpan setiap perintah di tabel `group_commands`
+  (`telegram_message_id` + `chat_id`). Kalau `message_id` yang sama
+  datang lagi, tugas kedua **tidak** dibuat; bot membalas dengan
+  `task_id` yang sudah dibuat sebelumnya.
+- **Webhook tidak pernah gagal karena perintah salah.** Format salah
+  dijelaskan lewat balasan di grup, dan webhook selalu menjawab
+  `{"ok": true, ...}`.
+
+### Persetujuan TIDAK lewat grup
+
+Tidak ada perintah persetujuan di grup — sengaja. `/setuju`,
+`/tolak`, dan `/approve` tidak ada dan tidak akan pernah menyetujui
+apa pun. Persetujuan tetap hanya lewat Muse pejabat di chat pribadi,
+melalui `POST /approvals`, dengan `telegram_user_id` yang cocok,
+`payload_hash` yang cocok, dan `permission_ref` yang masih berlaku.
+Alasannya: persetujuan di grup bisa dibaca dan ditiru siapa saja di
+grup, sedangkan persetujuan harus terikat pada pejabat dan versi
+dokumen yang ia lihat sendiri.
+
+### Bot harus bisa melihat pesan grup
+
+Supaya perintah terbaca, bot harus menjadi **admin grup** MINA
+SIRKULAR, atau privacy mode-nya dimatikan di BotFather
+(`/setprivacy` → Disable). Kalau privacy mode masih aktif dan bot
+bukan admin, bot hanya melihat perintah `/...` dan pesan yang
+menyebut namanya — perintah `/tugas`, `/status`, `/laporan`, dan
+`/bantuan` tetap terlihat karena semuanya diawali `/`, tapi pesan
+biasa tidak. Untuk V1 ini sudah cukup, karena semua perintah memang
+berawalan `/`.
+
+## Satu bot per peran (V2)
+
+Mulai versi `0.3.0-v2`, jawaban Muse di grup tampil sebagai pesan
+dari **bot peran itu sendiri** — misalnya jawaban Agen Ketua tampil
+sebagai pesan dari bot Agen Ketua, jawaban Agen Bendahara dari bot
+Agen Bendahara.
+
+### Kenapa akun pribadi pejabat TIDAK dipakai
+
+Akun @r4ndy20 (Ketua) dan @randy_jeksen (Bendahara) adalah akun
+Telegram pribadi milik manusia. Muse tidak bisa login sebagai akun
+itu, tidak punya password atau sesi Telegram-nya, dan tidak boleh
+menyamar sebagai mereka. Akun pribadi itu hanya dipakai untuk
+**pengenalan**: `telegram_user_id`-nya dicocokkan dengan tabel
+`officials` supaya bridge tahu perintah atau persetujuan itu
+benar-benar dari Ketua atau dari Bendahara.
+
+### Inbound satu bot utama, outbound per peran
+
+- **Masuk (inbound) tetap SATU bot utama.** Webhook
+  `POST /telegram/webhook` hanya mendengarkan bot utama
+  (`TELEGRAM_BOT_TOKEN`). Ini sengaja: kalau dua bot sama-sama
+  ada di grup dan sama-sama menerima perintah, satu perintah yang
+  sama akan diproses dua kali. Satu pendengar saja, tidak ada
+  duplikasi.
+- **Keluar (outbound) per peran.** Saat bridge mengirim pesan ke
+  grup, ia memilih token bot berdasarkan peran yang mengirim:
+  balasan perintah grup dikirim oleh bot peran **pengirim**
+  perintah (Ketua kirim `/tugas`, konfirmasinya datang dari bot
+  Agen Ketua); hasil persetujuan dikirim oleh bot peran
+  **penyetuju** (Bendahara menyetujui, hasilnya diposting bot
+  Agen Bendahara). Nama bot yang dipakai dicatat di audit log
+  (`bot_role`), nilai tokennya tidak pernah dicatat.
+- **Fallback.** Kalau token bot per peran belum disetel, bridge
+  mengirim lewat bot utama. V1 tetap jalan penuh dalam mode ini.
+
+### Cara membuat bot per peran (dilakukan pengguna di Telegram)
+
+1. Buka **@BotFather** di Telegram, kirim `/newbot`.
+2. Beri nama, yang disarankan: `Agen Ketua MINA SIRKULAR` untuk
+   bot Ketua, dan `Agen Bendahara MINA SIRKULAR` untuk bot
+   Bendahara. Username `@...` bot bebas dipilih pengguna saat
+   membuat bot — jangan menebak username yang belum dibuat.
+3. BotFather membalas dengan token. **Jangan kirim token itu di
+   chat atau di grup.** Langsung salin ke Railway Variables
+   (langkah 4).
+4. Ulangi langkah 1–3 untuk bot kedua, supaya tiap peran punya
+   token yang berbeda.
+5. Tambahkan **ketiga** bot (bot utama + bot Ketua + bot
+   Bendahara) ke grup MINA SIRKULAR. Bot utama harus bisa
+   membaca perintah (jadikan admin, atau matikan privacy mode di
+   BotFather dengan `/setprivacy` → Disable). Bot per peran
+   hanya perlu bisa mengirim pesan ke grup — jadikan anggota
+   grup, tidak wajib admin.
+
+### Variabel Railway yang ditambahkan (V2)
+
+Di Railway > Project > Variables, tambahkan (nilai dari BotFather,
+jangan ditulis di chat atau di kode):
+
+- `TELEGRAM_BOT_TOKEN_KETUA` — token bot Agen Ketua
+- `TELEGRAM_BOT_TOKEN_BENDAHARA` — token bot Agen Bendahara
+- `TELEGRAM_BOT_TOKEN_SEKRETARIS` dan
+  `TELEGRAM_BOT_TOKEN_TEKNIS` — placeholder, isi nanti saat
+  perannya ditunjuk
+
+Tidak perlu mengubah `TELEGRAM_BOT_TOKEN` yang sudah ada, tidak
+perlu set webhook ulang (webhook tetap di bot utama), dan tidak
+perlu mengubah `API_KEYS_JSON` atau `GROUP_CHAT_ID`.
+
+### Cara memeriksa di grup
+
+1. Cek `https://<domain-bridge>/health` — harus menunjukkan
+   `"version": "0.3.0-v2"` dan `"bots": {"ketua": true,
+   "bendahara": true, "sekretaris": false, "teknis": false,
+   "main": true}` (atau `false` untuk peran yang tokennya belum
+   disetel).
+2. Ketua kirim `/bantuan` di grup — balasan harus tampil dengan
+   **nama bot Agen Ketua** sebagai pengirim.
+3. Bendahara kirim `/status T-XXXXXX` — balasan harus tampil
+   dengan **nama bot Agen Bendahara**.
+4. Setujui satu tugas lewat Muse Bendahara — pesan hasil di grup
+   harus tampil dari bot Agen Bendahara. Kalau yang tampil masih
+   bot utama, berarti token per peran belum disetel atau salah
+   nama variabelnya — cek Railway Variables dan restart service.
+
 ## Menambah Sekretaris / Teknis nanti
 
 Saat pejabatnya sudah ditunjuk (nama + @username + telegram_user_id):
@@ -204,8 +361,12 @@ dan restart service. Tidak perlu mengubah kode.
 ## Keamanan — baca dulu
 
 - **Token bot Telegram tidak ada di repo ini.** Token hanya dari
-  env var `TELEGRAM_BOT_TOKEN`. Jangan pernah menulis token di kode,
-  `.env` yang di-commit, dokumen, atau chat.
+  env var: `TELEGRAM_BOT_TOKEN` (bot utama) dan, untuk V2,
+  `TELEGRAM_BOT_TOKEN_KETUA`, `TELEGRAM_BOT_TOKEN_BENDAHARA`,
+  `TELEGRAM_BOT_TOKEN_SEKRETARIS`, `TELEGRAM_BOT_TOKEN_TEKNIS`
+  (satu token berbeda per bot). Jangan pernah menulis token di kode,
+  `.env` yang di-commit, dokumen, atau chat. Audit log hanya
+  mencatat nama bot yang dipakai (`bot_role`), bukan nilai token.
 - **Jika token pernah tertulis di chat, revoke sekarang** lewat
   BotFather (`/revoke`), lalu pakai token baru. Token lama yang sudah
   bocor tidak boleh dipakai lagi, meskipun "hanya di chat pribadi".
@@ -221,6 +382,13 @@ dan restart service. Tidak perlu mengubah kode.
 
 ## TODO untuk V1 (belum di skeleton ini)
 
+- [x] **Parser perintah grup Telegram** — selesai di `0.2.0-v1`
+  (`/bantuan`, `/tugas`, `/status`, `/laporan`, idempotensi per
+  `telegram_message_id`). Lihat "Perintah grup Telegram (V1)" di atas.
+- [x] **Satu bot per peran (V2)** — selesai di `0.3.0-v2`
+  (inbound satu bot utama, outbound bot per peran dengan fallback
+  ke bot utama, `GET /health` menampilkan status `bots`).
+  Lihat "Satu bot per peran (V2)" di atas.
 - [ ] **Kartu persetujuan di DM Telegram** — tombol Setujui / Ubah /
   Kembalikan di DM pejabat. Saat ini `POST /telegram/webhook`
   hanya mencatat DM dan mengembalikan `todo:
