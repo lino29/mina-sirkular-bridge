@@ -54,6 +54,28 @@ V3 (0.4.0): chatting proyek lewat Muse, tanpa API LLM baru.
   Jawaban diberi label "[Agen <peran>]" supaya jelas itu jawaban
   agen, bukan pernyataan manusia pejabatnya.
 
+V4 (0.5.0): fast path kata kunci, kirim dokumen, database persisten.
+- Fast path (V4-7): pertanyaan yang sering ditanyakan dan cocok
+  kata kuncinya secara jelas dijawab LANGSUNG oleh bridge dari
+  fakta di KNOWLEDGE.md, tanpa membangunkan Muse (instan).
+  Hanya bila kecocokan kata kunci jelas dan jawabannya ada di
+  KNOWLEDGE.md; kalau ragu, alur tanya normal ke Muse tetap jalan.
+  Jawaban diberi label "[Agen <peran>]" yang sama dan dicatat
+  di audit sebagai fast_path_answered. Tanpa LLM langsung.
+- Kirim dokumen (V4-1): perintah grup /dokumen membuat tugas
+  type "dokumen". Muse mengunggah file lewat POST
+  /tasks/{task_id}/file (multipart, X-API-Key peran tujuan,
+  maks. 10 MB, hanya .pdf/.xlsx/.docx/.md). File TIDAK PERNAH
+  dikirim otomatis: baru dikirim ke grup via sendDocument saat
+  pejabat menyetujui lewat POST /approvals dengan
+  action_type "kirim_dokumen". Setelah terkirim, file lokal
+  dihapus (Telegram menyimpan salinannya).
+- Database persisten (V4-5): DATABASE_PATH sudah didukung sejak
+  MVP; di Railway, mount Volume ke path itu (mis. /data) dan
+  set DATABASE_PATH=/data/bridge.db supaya SQLite tidak hilang
+  saat redeploy. File dokumen ikut disimpan di bawah direktori
+  yang sama (FILES_BASE), jadi ikut persisten bersama volume.
+
 KEAMANAN:
   * Token bot Telegram HANYA dari env var. Bot utama:
     TELEGRAM_BOT_TOKEN. Bot per peran (V2, opsional):
@@ -75,13 +97,14 @@ Jalankan lokal:
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -116,7 +139,21 @@ except json.JSONDecodeError:
     API_KEYS = {}
 
 PROJECT_NAME = "MINA SIRKULAR berbasis BSF"
-VERSION = "0.4.0-v3"
+VERSION = "0.5.0-v4"
+
+# File dokumen yang diunggah Muse (V4-1) disimpan sementara di bawah
+# direktori yang sama dengan database, supaya ikut persisten bila
+# DATABASE_PATH menunjuk ke Railway Volume (mis. /data/bridge.db
+# -> file di /data/files/<task_id>/). Jangan pernah di-commit.
+FILES_BASE = Path(DATABASE_PATH).parent / "files"
+MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+ALLOWED_FILE_EXTS = {".pdf", ".xlsx", ".docx", ".md"}
+FILE_MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".md": "text/markdown",
+}
 
 # Peran MVP. Sekretaris dan Teknis sengaja non-aktif sampai
 # pejabatnya ditunjuk (nama + @username + telegram_user_id).
@@ -218,6 +255,16 @@ CREATE TABLE IF NOT EXISTS chat_questions (
     task_id TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, telegram_message_id)
+);
+CREATE TABLE IF NOT EXISTS task_files (
+    task_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL,
+    sent_at TEXT,
+    PRIMARY KEY (task_id, filename)
 );
 """
 
@@ -461,6 +508,153 @@ def is_chat_trigger(text: str, message: dict) -> bool:
     return low.startswith(CHAT_TRIGGERS)
 
 
+# ---------------------------------------------------------------------------
+# Fast path kata kunci (V4-7)
+# ---------------------------------------------------------------------------
+# Pertanyaan yang sering ditanyakan dijawab LANGSUNG oleh bridge dari
+# fakta di KNOWLEDGE.md, tanpa membangunkan Muse (instan). Aturan:
+#  - Jawaban HANYA dari fakta yang tertulis di KNOWLEDGE.md di bawah.
+#    Jangan mengarang angka; kalau tidak ada di daftar ini, kembalikan
+#    None supaya alur tanya normal ke Muse tetap jalan.
+#  - Kecocokan harus jelas: pemicu adalah frasa spesifik (mis. "termin i",
+#    "rak november", "buku kas"), dicocokkan dengan batas kata supaya
+#    "termin ii" tidak tertukar dengan "termin i". Urutan daftar:
+#    yang paling spesifik dulu.
+#  - Setiap jawaban diberi label "[Agen <peran>]" yang sama seperti
+#    jawaban chat V3, dan dicatat di audit sebagai fast_path_answered.
+#  - Idempotensi: pesan yang sama (chat_id, telegram_message_id) hanya
+#    dijawab sekali, lewat tabel chat_questions yang sama dengan V3.
+
+FAST_PATH_ENTRIES = [
+    ("termin_ii",
+     ["termin ii", "termin 2", "termin dua"],
+     "Termin II adalah 35% dari pagu proyek, Rp 26.200.055 (USD 1.493,37), "
+     "rencana pencairan Januari 2027. Syaratnya: bukti penggunaan layak "
+     "minimal 70% Termin I, yaitu Rp 31.440.066, plus Laporan Kemajuan 1 "
+     "yang dikirim paling lambat 4 Desember 2026."),
+    ("termin_iii",
+     ["termin iii", "termin 3", "termin tiga"],
+     "Termin III maksimal 5% dari pagu proyek, Rp 3.742.865 (USD 213,34), "
+     "berdasarkan biaya aktual yang layak, paling lambat 14 April 2027 "
+     "jika Laporan Akhir lengkap dan benar pada 31 Maret 2027."),
+    ("termin_i",
+     ["termin i", "termin 1", "termin satu"],
+     "Termin I adalah 60% dari pagu proyek, Rp 44.914.380 (USD 2.560,06), "
+     "rencana pencairan 13 November 2026. Fokusnya: persiapan lokasi dan "
+     "audit sumber organik, pengadaan wadah pilah, timbangan, biopond, rak, "
+     "kandang induk dan nursery BSF, telur maggot/penetasan awal, APD, "
+     "pembekalan relawan, dan pelatihan praktik pertama. Syarat Termin II: "
+     "bukti penggunaan layak minimal 70% Termin I, yaitu Rp 31.440.066."),
+    ("pagu_selisih",
+     ["pagu", "selisih pagu", "selisih rab", "selisih 300"],
+     "Pagu bruto perjanjian (S06) adalah Rp 74.857.300 (sekitar "
+     "USD 4.266,77), sedangkan total RAB adalah Rp 74.857.000 "
+     "(USD 4.266,75). Selisihnya Rp 300 dan belum dirinci. Jangan memakai "
+     "total lembar tahap (Rp 73.607.000) sebagai nilai termin."),
+    ("total_rab",
+     ["total rab", "total anggaran", "total dana", "total proyek",
+      "berapa total"],
+     "Total RAB proyek adalah Rp 74.857.000 (USD 4.266,75), kurs acuan "
+     "Rp 17.544,25 per USD 1. Pagu bruto perjanjian adalah Rp 74.857.300 "
+     "— selisih Rp 300 dengan RAB belum dirinci."),
+    ("kurs",
+     ["kurs"],
+     "Kurs acuan RAB adalah Rp 17.544,25 per USD 1."),
+    ("rak_november",
+     ["rak november", "rak nov"],
+     "RAK November 2026 adalah Rp 27.320.000 (USD 1.557,21)."),
+    ("rak_desember",
+     ["rak desember", "rak des"],
+     "RAK Desember 2026 adalah Rp 20.415.000 (USD 1.163,63)."),
+    ("rak_januari",
+     ["rak januari", "rak jan"],
+     "RAK Januari 2027 adalah Rp 8.160.000 (USD 465,11)."),
+    ("rak_februari",
+     ["rak februari", "rak feb"],
+     "RAK Februari 2027 adalah Rp 4.350.000 (USD 247,94)."),
+    ("rak_maret",
+     ["rak maret", "rak mar"],
+     "RAK Maret 2027 adalah Rp 13.362.000 (USD 761,62)."),
+    ("rak_semua",
+     ["rak bulan", "rak bulanan", "total rak", "daftar rak"],
+     "RAK bulanan: November 2026 Rp 27.320.000, Desember Rp 20.415.000, "
+     "Januari 2027 Rp 8.160.000, Februari Rp 4.350.000, Maret "
+     "Rp 13.362.000. Total Rp 73.607.000. Peringatan kas: RAK November + "
+     "Desember (Rp 47.735.000) melebihi Termin I sebesar Rp 2.820.620."),
+    ("rak_biopond",
+     ["rak biopond", "rak untuk biopond"],
+     "Menurut RAB, ada 2 rak biopond (M04a) untuk 10 biopond ±60 liter "
+     "(M03). Modul membahas kebutuhan 20 biopond (10 pinjaman) — jumlah "
+     "aktual menunggu inventaris."),
+    ("ambang_70",
+     ["70%", "tujuh puluh persen", "ambang"],
+     "Ambang 70% Termin I adalah Rp 31.440.066. Itu syarat bukti "
+     "penggunaan layak untuk pencairan Termin II, bersama Laporan Kemajuan "
+     "1. RAK November (Rp 27.320.000) masih Rp 4.120.066 di bawah ambang ini."),
+    ("laporan_kemajuan_1",
+     ["laporan kemajuan", "4 desember", "4 des"],
+     "Laporan Kemajuan 1 jatuh tempo paling lambat 4 Desember 2026."),
+    ("kegiatan_berakhir",
+     ["kapan berakhir", "berakhir", "akhir kegiatan", "kegiatan berakhir",
+      "laporan akhir"],
+     "Semua kegiatan berakhir 15 Maret 2027, dan Laporan Akhir paling "
+     "lambat 31 Maret 2027. Termin III paling lambat 14 April 2027."),
+    ("buku_kas",
+     ["buku kas", "buku pengeluaran"],
+     "Buku Pengeluaran per 30 November 2026: total Rp 0, 0 transaksi "
+     "tercatat, 0 bukti. Baris contoh di template (16 Nov, bibit mangrove, "
+     "Rp 450.000) adalah contoh template, BUKAN transaksi MINA SIRKULAR."),
+]
+
+
+def _fast_path_norm(text: str) -> str:
+    """Normalisasi teks untuk pencocokan kata kunci: huruf kecil,
+    tanda baca jadi spasi (kecuali % dan angka), spasi digabung."""
+    low = (text or "").lower()
+    low = re.sub(r"[^a-z0-9% ]+", " ", low)
+    return re.sub(r"\s+", " ", low).strip()
+
+
+def fast_path_answer(text: str) -> tuple[str, str] | None:
+    """Kembalikan (key, jawaban) bila pertanyaan cocok dengan satu
+    entri fast path secara jelas, atau None bila ragu — pemanggil
+    lalu melanjutkan alur tanya normal ke Muse."""
+    norm = _fast_path_norm(text)
+    if not norm:
+        return None
+    for key, triggers, answer in FAST_PATH_ENTRIES:
+        for trigger in triggers:
+            if re.search(r"(?<!\w)" + re.escape(trigger) + r"(?!\w)", norm):
+                return key, answer
+    return None
+
+
+async def try_fast_path(conn, text: str, to_role: str, chat_id: int,
+                        message_id) -> bool:
+    """Coba jawab langsung dari fast path. Kembalikan True bila
+    dijawab (tugas tanya TIDAK dibuat), False bila tidak cocok."""
+    found = fast_path_answer(text)
+    if not found:
+        return False
+    key, answer = found
+    if message_id is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_questions"
+            " (chat_id, telegram_message_id, task_id, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (chat_id, message_id, None,
+             datetime.now(timezone.utc).isoformat()),
+        )
+    sent = await send_telegram_message(
+        chat_id, f"[Agen {to_role}] {answer}", role=to_role)
+    audit(conn, None, "bridge", "fast_path_answered",
+          {"matched": key, "bot_role": bot_role_for(to_role),
+           "chat_id": chat_id, "telegram_message_id": message_id,
+           "result": "sent" if sent else "telegram_unavailable_token_not_set"})
+    conn.commit()
+    return True
+
+
 # Perintah grup V1. Persetujuan sengaja TIDAK ada di daftar ini:
 # tidak ada /setuju, /tolak, /approve, atau perintah persetujuan
 # lain di grup. Persetujuan hanya lewat POST /approvals dari
@@ -468,6 +662,8 @@ def is_chat_trigger(text: str, message: dict) -> bool:
 GROUP_HELP_TEXT = (
     "Perintah grup MINA SIRKULAR:\n"
     "/tugas <peran> <instruksi> - buat tugas untuk peran lain\n"
+    "/dokumen <peran> <instruksi> - minta peran lain siapkan dokumen; "
+    "file dikirim ke grup hanya setelah pejabat menyetujuinya\n"
     "/status <task_id> - lihat status tugas\n"
     "/laporan - Ketua minta rekap ke Bendahara\n"
     "/tanya <pertanyaan> - tanya soal proyek ke Agen Ketua/Bendahara\n"
@@ -580,6 +776,46 @@ async def send_telegram_message(chat_id: int, text: str,
         # Log hanya nama botnya, BUKAN tokennya.
         print(f"WARNING: gagal kirim Telegram via bot {bot_role}: {exc}")
         return None
+
+
+async def send_telegram_document(chat_id: int, file_path: Path, filename: str,
+                                 caption: str,
+                                 role: str | None = None) -> dict | None:
+    """Kirim file ke Telegram sebagai bot peran `role` (V4-1, sendDocument).
+
+    Dipakai HANYA setelah persetujuan manusia lewat POST /approvals
+    dengan action_type "kirim_dokumen" — dokumen tidak pernah dikirim
+    otomatis. Tanpa token, kembalikan None. Nilai token TIDAK PERNAH
+    dicatat / di-log di sini.
+    """
+    token, bot_role = token_for_role(role)
+    if not token:
+        print("WARNING: tidak ada token bot; dokumen tidak dikirim.")
+        return None
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    mime = FILE_MIME_TYPES.get(file_path.suffix.lower(),
+                               "application/octet-stream")
+    try:
+        with open(file_path, "rb") as fh:
+            files = {"document": (filename, fh, mime)}
+            data = {"chat_id": str(chat_id), "caption": caption[:1024]}
+            async with httpx.AsyncClient(timeout=60) as client:
+                resp = await client.post(url, data=data, files=files)
+                resp.raise_for_status()
+                return resp.json()
+    except Exception as exc:  # noqa: BLE001 - kirim ulang ditangani idempotency
+        print(f"WARNING: gagal kirim dokumen Telegram via bot {bot_role}: {exc}")
+        return None
+
+
+def get_task_file(conn, task_id: str) -> dict | None:
+    """Ambil file dokumen yang sudah diunggah untuk tugas ini (V4-1)."""
+    row = conn.execute(
+        "SELECT * FROM task_files WHERE task_id = ? AND sent_at IS NULL"
+        " ORDER BY uploaded_at DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return dict(row) if row else None
 
 
 # ---------------------------------------------------------------------------
@@ -726,6 +962,73 @@ async def submit_result(task_id: str, body: TaskResult):
         conn.close()
 
 
+@app.post("/tasks/{task_id}/file")
+async def upload_task_file(task_id: str, file: UploadFile = File(...),
+                           x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    """Unggah file dokumen untuk tugas type "dokumen" (V4-1).
+
+    Hanya Muse peran tujuan tugas yang boleh mengunggah (header
+    X-API-Key harus cocok dengan kunci peran itu). Batas 10 MB,
+    ekstensi hanya .pdf/.xlsx/.docx/.md. File disimpan sementara di
+    FILES_BASE/<task_id>/ dan baru dikirim ke grup setelah pejabat
+    menyetujui lewat POST /approvals (action_type "kirim_dokumen").
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Tugas tidak ditemukan")
+        task = dict(row)
+        if task.get("type") != "dokumen":
+            raise HTTPException(
+                status_code=400,
+                detail="Hanya tugas type 'dokumen' yang bisa menerima file")
+        if task.get("status") == "done":
+            raise HTTPException(
+                status_code=400, detail="Tugas sudah selesai, file tidak diterima")
+        check_api_key(task["to_role"], x_api_key)
+        filename = Path(file.filename or "").name
+        ext = Path(filename).suffix.lower()
+        if not filename or ext not in ALLOWED_FILE_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Ekstensi tidak diizinkan: {ext or '(tanpa ekstensi)'}."
+                       " Hanya .pdf, .xlsx, .docx, .md")
+        content = await file.read()
+        if len(content) > MAX_FILE_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File terlalu besar: {len(content)} byte, maks 10 MB")
+        if not content:
+            raise HTTPException(status_code=400, detail="File kosong")
+        dest_dir = FILES_BASE / task_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / filename
+        dest.write_bytes(content)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO task_files (task_id, filename, stored_path,"
+            " size_bytes, uploaded_by, uploaded_at, sent_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, NULL)"
+            " ON CONFLICT(task_id, filename) DO UPDATE SET"
+            " stored_path = excluded.stored_path,"
+            " size_bytes = excluded.size_bytes,"
+            " uploaded_by = excluded.uploaded_by,"
+            " uploaded_at = excluded.uploaded_at, sent_at = NULL",
+            (task_id, filename, str(dest), len(content),
+             task["to_role"], now),
+        )
+        audit(conn, task_id, task["to_role"], "file_uploaded",
+              {"filename": filename, "size_bytes": len(content)})
+        conn.commit()
+        return {"task_id": task_id, "filename": filename,
+                "size_bytes": len(content), "stored": True}
+    finally:
+        conn.close()
+
+
 @app.post("/approvals", status_code=201)
 async def create_approval(body: ApprovalCreate):
     conn = get_conn()
@@ -796,6 +1099,75 @@ async def create_approval(body: ApprovalCreate):
                     "executed": True, "duplicate": True,
                     "result": dict(existing)["result"],
                     "idempotency_key": key}
+
+        # V4-1: kirim dokumen — hanya bila ada file yang diunggah,
+        # dan hanya setelah persetujuan ini. Kalau pengiriman gagal
+        # (mis. token belum disetel), file tetap disimpan dan tugas
+        # tidak ditandai done, supaya persetujuan berikutnya bisa
+        # mencoba lagi; kunci idempotensi belum tercatat.
+        if body.action_type == "kirim_dokumen":
+            doc = get_task_file(conn, body.task_id)
+            if not doc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Belum ada file yang diunggah untuk tugas ini;"
+                           " dokumen tidak dikirim")
+            file_path = Path(doc["stored_path"])
+            if not file_path.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail="File dokumen tidak ditemukan di bridge;"
+                           " unggah ulang lewat POST /tasks/{task_id}/file")
+            caption = (f"[{task['task_id']}] {doc['filename']} - disetujui"
+                       f" oleh {body.approver_role}.")
+            sent = await send_telegram_document(
+                GROUP_CHAT_ID, file_path, doc["filename"], caption,
+                role=body.approver_role)
+            if not sent:
+                return {"approval_id": approval_id, "decision": "approve",
+                        "executed": False, "duplicate": False,
+                        "result": "telegram_unavailable_token_not_set",
+                        "idempotency_key": key}
+            result = "sent"
+            telegram_message_id = None
+            if isinstance(sent.get("result"), dict):
+                telegram_message_id = str(sent["result"].get("message_id"))
+            execution_id = f"E-{uuid.uuid4().hex[:6].upper()}"
+            conn.execute(
+                "INSERT INTO executions (execution_id, task_id, idempotency_key,"
+                " permission_ref, result, telegram_message_id, executed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (execution_id, body.task_id, key, body.permission_ref, result,
+                 telegram_message_id, now),
+            )
+            conn.execute(
+                "UPDATE task_files SET sent_at = ? WHERE task_id = ?"
+                " AND filename = ?",
+                (now, body.task_id, doc["filename"]),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'done' WHERE task_id = ?",
+                (body.task_id,),
+            )
+            audit(conn, body.task_id, body.approver_role, "document_sent",
+                  {"execution_id": execution_id, "idempotency_key": key,
+                   "result": result, "filename": doc["filename"],
+                   "size_bytes": doc["size_bytes"],
+                   "bot_role": bot_role_for(body.approver_role)})
+            conn.commit()
+            # File lokal dihapus setelah terkirim (Telegram menyimpan
+            # salinannya). Kegagalan hapus tidak menggagalkan hasil.
+            try:
+                file_path.unlink()
+                parent = file_path.parent
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+            return {"approval_id": approval_id, "decision": "approve",
+                    "executed": True, "duplicate": False,
+                    "execution_id": execution_id, "idempotency_key": key,
+                    "result": result, "filename": doc["filename"]}
 
         # Eksekusi MVP: kirim ringkasan ke grup Telegram.
         # V2: dikirim oleh bot peran penyetuju, supaya di grup tampil
@@ -980,6 +1352,10 @@ async def telegram_webhook(request: Request):
                       {"telegram_message_id": message_id, "chat_id": chat_id})
                 conn.commit()
                 return {"ok": True, "duplicate": True}
+            # V4-7: fast path — jawab langsung bila cocok kata kunci.
+            if await try_fast_path(conn, text.strip(), sender_role,
+                                   chat_id, message_id):
+                return {"ok": True, "fast_path": True}
             task_id, _ = create_chat_task(
                 conn, sender_role, sender_role, text.strip(),
                 chat_id, message_id, True)
@@ -1071,6 +1447,43 @@ async def telegram_webhook(request: Request):
                             reply = (f"Tugas {task_id} dibuat: {sender_role} -> "
                                      f"{target_role} - {short}. Agen {target_role} "
                                      "akan memeriksa di bridge.")
+            elif command == "dokumen":
+                # V4-1: minta peran lain menyiapkan dokumen. Sama seperti
+                # /tugas, tapi type "dokumen": Muse peran tujuan mengunggah
+                # file lewat POST /tasks/{task_id}/file, dan file baru
+                # dikirim ke grup setelah pejabat menyetujui lewat
+                # POST /approvals (action_type "kirim_dokumen").
+                parts = args.split(None, 1)
+                if len(parts) < 2 or not parts[1].strip():
+                    reply = ("Format: /dokumen <peran> <instruksi>. Contoh: "
+                             "/dokumen bendahara Buatkan rekap pengeluaran "
+                             "November dalam Excel.")
+                else:
+                    target_role = parts[0].lower()
+                    instruction = parts[1].strip()
+                    if target_role not in GROUP_ROLES:
+                        reply = (f"Peran tujuan tidak dikenal: {target_role}. "
+                                 "Peran: ketua, bendahara, sekretaris, teknis.")
+                    else:
+                        target = get_official(conn, target_role)
+                        if not target or not target["active"]:
+                            reply = (f"Peran {target_role} belum aktif / belum "
+                                     "ditunjuk, tugas tidak dibuat.")
+                        else:
+                            payload = {"judul": instruction[:80],
+                                       "perintah_grup": True,
+                                       "telegram_message_id": message_id,
+                                       "telegram_chat_id": chat_id}
+                            task_id, _ = create_task_record(
+                                conn, sender_role, target_role,
+                                "dokumen", instruction, payload)
+                            short = instruction if len(instruction) <= 100 \
+                                else instruction[:97] + "..."
+                            reply = (f"Tugas dokumen {task_id} dibuat: "
+                                     f"{sender_role} -> {target_role} - {short}. "
+                                     f"Agen {target_role} akan menyiapkan file. "
+                                     "File dikirim ke grup hanya setelah "
+                                     "disetujui pejabat.")
             elif command == "status":
                 wanted = args.split(None, 1)[0] if args else ""
                 if not wanted:
@@ -1101,13 +1514,19 @@ async def telegram_webhook(request: Request):
                         reply = (f"Peran {to_role} belum aktif / belum "
                                  "ditunjuk, pertanyaan tidak diteruskan.")
                     else:
-                        task_id, _ = create_chat_task(
-                            conn, sender_role, to_role, args,
-                            chat_id, message_id, False)
-                        event = "chat_question_received"
-                        reply = (f"Pertanyaan diteruskan ke Agen {to_role} "
-                                 f"({task_id}). Jawabannya akan dikirim di sini "
-                                 "setelah Muse menjawab.")
+                        # V4-7: fast path — jawab langsung bila cocok kata kunci.
+                        if await try_fast_path(conn, args, to_role,
+                                               chat_id, message_id):
+                            event = "fast_path_answered"
+                            reply = None
+                        else:
+                            task_id, _ = create_chat_task(
+                                conn, sender_role, to_role, args,
+                                chat_id, message_id, False)
+                            event = "chat_question_received"
+                            reply = (f"Pertanyaan diteruskan ke Agen {to_role} "
+                                     f"({task_id}). Jawabannya akan dikirim di sini "
+                                     "setelah Muse menjawab.")
             elif command == "laporan":
                 if sender_role != "ketua":
                     reply = "Perintah /laporan hanya untuk Ketua di MVP ini."
@@ -1153,7 +1572,8 @@ async def telegram_webhook(request: Request):
                 # datang dari bot Agen Ketua).
                 await send_telegram_message(
                     GROUP_CHAT_ID, reply, role=sender_role)
-            return {"ok": True, "command": command, "task_id": task_id}
+            return {"ok": True, "command": command, "task_id": task_id,
+                    "fast_path": event == "fast_path_answered"}
 
         # --- Chat bebas soal proyek V3 ----------------------------------
         # Pesan biasa di grup yang memanggil bot / diawali kata tanya /
@@ -1184,6 +1604,10 @@ async def telegram_webhook(request: Request):
                       {"to_role": to_role, "sender_role": sender_role})
                 conn.commit()
                 return {"ok": True, "ignored": "inactive_target"}
+            # V4-7: fast path — jawab langsung bila cocok kata kunci.
+            if await try_fast_path(conn, text.strip(), to_role,
+                                   chat_id, message_id):
+                return {"ok": True, "fast_path": True}
             task_id, _ = create_chat_task(
                 conn, sender_role, to_role, text.strip(),
                 chat_id, message_id, False)

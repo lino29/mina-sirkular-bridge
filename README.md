@@ -7,6 +7,13 @@ Bridge adalah server kecil di luar Muse. Ia **bukan** fitur bawaan Muse
 dan **bukan** workspace bersama di dalam Muse. Ia adalah titik temu
 antara empat agen Muse pribadi (satu per pejabat) dan satu grup Telegram.
 
+**Versi saat ini: 0.5.0-v4** — V1 perintah grup, V2 satu bot per peran,
+V3 chatting proyek lewat Muse, V4 fast path kata kunci (V4-7), kirim
+dokumen dari Telegram (V4-1), dan database persisten lewat Railway
+Volume (V4-5). Lihat "Kirim dokumen dari Telegram (V4-1)", "Fast path
+kata kunci (V4-7)", dan "Database persisten — Railway Volume (V4-5)"
+di bawah.
+
 ## Apa yang dilakukan bridge
 
 - Menyimpan **tugas bernomor** (`T-XXXXXX`) dari satu agen ke agen lain.
@@ -68,7 +75,8 @@ bagian "Menambah Sekretaris / Teknis" di bawah).
 | `POST /tasks` | Buat tugas baru (pengirim dan penerima harus peran aktif). |
 | `GET /tasks?to={role}&status=open` | Agen polling tugas untuk perannya. Header `X-API-Key` wajib jika `API_KEYS_JSON` disetel. |
 | `POST /tasks/{id}/result` | Agen menyerahkan hasil (`awaiting_approval` / `done` / `failed`). V3: hasil chat (`type` `tanya`) dengan status `done` dikirim otomatis ke Telegram sebagai `[Agen <peran>] <jawaban>`, idempotent per `task_id`. |
-| `POST /approvals` | Pejabat menyetujui / menolak / mengembalikan. Memeriksa `telegram_user_id` cocok dengan peran, `payload_hash` cocok dengan tugas, dan `permission_ref` masih berlaku. Jika disetujui, eksekusi dicek idempotensinya dulu. |
+| `POST /tasks/{id}/file` | V4-1: Muse peran tujuan mengunggah file dokumen untuk tugas type `dokumen` (multipart, header `X-API-Key` peran tujuan, maks. 10 MB, hanya `.pdf` / `.xlsx` / `.docx` / `.md`). File disimpan sementara dan baru dikirim ke grup setelah persetujuan (`kirim_dokumen`). |
+| `POST /approvals` | Pejabat menyetujui / menolak / mengembalikan. Memeriksa `telegram_user_id` cocok dengan peran, `payload_hash` cocok dengan tugas, dan `permission_ref` masih berlaku. Jika disetujui, eksekusi dicek idempotensinya dulu. `action_type` `kirim_dokumen` (V4-1) mengirim file tugas ke grup via `sendDocument`, lalu menghapus file lokal. |
 | `POST /permissions` | Buat izin `one_time` atau `routine`. |
 | `DELETE /permissions/{id}` | Cabut izin (baris tidak dihapus, hanya ditandai `revoked_at`). |
 | `POST /telegram/webhook` | Terima update Bot API. Abaikan pengirim tidak terdaftar dan chat selain grup resmi. V1: proses perintah grup (`/bantuan`, `/tugas`, `/status`, `/laporan`) dari pejabat aktif, dengan idempotensi per `telegram_message_id`. V3: proses `/tanya`, chat bebas soal proyek di grup (mention / balas bot / kata tanya / "?"), dan DM ke bot utama. |
@@ -205,6 +213,7 @@ memeriksa tugas — **persetujuan tidak pernah dilakukan di grup**.
 |---|---|---|---|
 | `/bantuan` atau `/help` | Pejabat aktif mana pun | `/bantuan` | Bot membalas daftar perintah |
 | `/tugas <peran> <instruksi>` | Pejabat aktif mana pun | `/tugas bendahara Siapkan rekap pengeluaran` | Tugas baru dibuat dari pengirim ke peran tujuan, `type` `perintah_grup` |
+| `/dokumen <peran> <instruksi>` | Pejabat aktif mana pun | `/dokumen bendahara Buatkan rekap pengeluaran November dalam Excel` | Tugas baru `type` `dokumen` dari pengirim ke peran tujuan. Muse peran tujuan mengunggah file lewat `POST /tasks/{id}/file`; file dikirim ke grup hanya setelah pejabat menyetujui (`action_type` `kirim_dokumen`). Lihat "Kirim dokumen dari Telegram (V4-1)". |
 | `/status <task_id>` | Pejabat aktif mana pun | `/status T-ABC123` | Bot membalas `from -> to`, `type`, `status`, dan hasil (maks. 300 karakter) |
 | `/laporan` | Hanya Ketua | `/laporan` | Tugas `ketua -> bendahara`, `type` `siapkan_bahan_laporan`, instruksi "Siapkan rekap kemajuan dan pengeluaran periode berjalan untuk laporan Ketua" |
 
@@ -389,7 +398,10 @@ tetap hanya dicatat sebagai `telegram_message_received`, tidak dijawab.
 
 ### Cara memeriksa
 
-1. Cek `https://<domain-bridge>/health` — harus `"version": "0.4.0-v3"`.
+1. Cek `https://<domain-bridge>/health` — harus `"version": "0.5.0-v4"`.
+   (Catatan: pertanyaan "Termin I itu apa?" kini dijawab fast path V4-7
+   secara instan; untuk menguji alur Muse V3, pakai pertanyaan di luar
+   daftar fast path, mis. "tolong jelaskan uji nila".)
 2. Di grup, kirim: `halo, tolong jelaskan Termin I itu apa?`
    Bot harus membalas pengakuan diteruskan, lalu jawaban
    `[Agen bendahara] ...` (atau `[Agen ketua]`, tergantung penyebutan).
@@ -397,6 +409,132 @@ tetap hanya dicatat sebagai `telegram_message_received`, tidak dijawab.
    kembali ke DM yang sama.
 4. Cek `GET /audit?task_id=T-XXXXXX` — harus ada `chat_question_received`,
    `result_submitted`, dan `chat_answer_sent`.
+
+## Kirim dokumen dari Telegram (V4-1)
+
+Mulai versi `0.5.0-v4`, pejabat bisa meminta dokumen lewat grup, dan file
+dikirim ke grup — tapi **tidak pernah otomatis**: file hanya dikirim
+setelah pejabat menyetujui lewat Muse-nya di chat pribadi.
+
+### Alur
+
+1. Pejabat kirim di grup: `/dokumen bendahara Buatkan rekap pengeluaran
+   November dalam Excel` — bridge membuat tugas `type` `dokumen`
+   (`T-XXXXXX`), idempotent per `telegram_message_id` seperti `/tugas`.
+2. Muse peran tujuan menyiapkan file, lalu mengunggahnya:
+   ```bash
+   curl -X POST http://localhost:8000/tasks/T-ABC123/file \
+     -H "X-API-Key: <kunci-peran-tujuan>" \
+     -F "file=@Rekap-November.xlsx"
+   ```
+   Aturan upload: multipart, header `X-API-Key` harus cocok dengan kunci
+   peran tujuan tugas, maks. **10 MB**, ekstensi hanya **.pdf / .xlsx /
+   .docx / .md**. Upload tanpa kunci yang benar ditolak `401`; ekstensi
+   lain (mis. `.exe`) ditolak `400`. File disimpan sementara di
+   `<direktori-database>/files/<task_id>/` (ikut persisten bila memakai
+   Railway Volume, lihat di bawah).
+3. Muse menyerahkan hasil seperti biasa (`POST /tasks/{id}/result`,
+   status `awaiting_approval`).
+4. Pejabat menyetujui lewat Muse-nya (`POST /approvals`, `decision`
+   `approve`, `action_type` `kirim_dokumen`, `payload_hash` cocok).
+   Bridge mengirim file ke grup via Telegram `sendDocument` memakai
+   token bot per peran penyetuju (fallback bot utama), dengan caption
+   `[T-XXXXXX] <nama-file> - disetujui oleh <peran>.`
+5. Setelah terkirim, file lokal **dihapus** (Telegram menyimpan
+   salinannya). Metadata tercatat di `executions` dan audit
+   (`document_sent`, idempotency_key `<task_id>:kirim_dokumen:<penerima>`).
+   Persetujuan kedua untuk tugas yang sama mengembalikan
+   `duplicate: true` dan **tidak** mengirim file kedua kalinya.
+6. Kalau pengiriman gagal (mis. token belum disetel), file tetap
+   tersimpan dan tugas tidak ditandai `done`, supaya persetujuan
+   berikutnya bisa mencoba lagi.
+
+### Format dokumen (keputusan Jeksen, 30 Nov 2026)
+
+- **Excel** bila banyak perhitungan atau angka detail (mis. rekap
+  pengeluaran, Buku Kas).
+- **PDF / DOCX** untuk laporan resmi, sesuai template yang diberikan.
+
+## Fast path kata kunci (V4-7)
+
+Mulai versi `0.5.0-v4`, pertanyaan yang sering ditanyakan dijawab
+**langsung oleh bridge dalam hitungan detik**, tanpa membangunkan Muse
+dan tanpa LLM langsung — sesuai keputusan Jeksen (tetap lewat Muse DAN
+fast path, tanpa LLM langsung).
+
+### Cara kerja
+
+- Di webhook, sebelum membuat tugas `tanya`, bridge memeriksa apakah
+  pertanyaan cocok dengan salah satu frasa kunci di `FAST_PATH_ENTRIES`
+  (`main.py`). Pencocokan memakai batas kata, supaya "Termin II" tidak
+  tertukar dengan "Termin I".
+- Kalau cocok, bridge langsung mengirim `[Agen <peran>] <jawaban>` ke
+  chat asal (grup atau DM), lewat bot peran tujuan, dan mencatat audit
+  `fast_path_answered`. Tugas `tanya` **tidak dibuat**.
+- Kalau ragu (tidak ada frasa kunci yang cocok), alur tanya normal ke
+  Muse tetap jalan seperti V3.
+- Jawaban HANYA dari fakta di `KNOWLEDGE.md`. Daftar yang dicakup:
+  Termin I/II/III, total RAB dan pagu (termasuk selisih Rp 300), kurs,
+  RAK per bulan (Nov Rp 27.320.000, Des Rp 20.415.000, Jan Rp 8.160.000,
+  Feb Rp 4.350.000, Mar Rp 13.362.000) dan totalnya, rak biopond
+  (2 rak untuk 10 biopond), ambang 70% (Rp 31.440.066), tenggat Laporan
+  Kemajuan 1 (4 Des 2026), kegiatan berakhir (15 Mar 2027) dan Laporan
+  Akhir (31 Mar 2027), Buku Kas (Rp 0).
+- Idempotensi: pesan yang sama (`chat_id`, `telegram_message_id`) hanya
+  dijawab sekali, lewat tabel `chat_questions` yang sama dengan V3.
+
+### Cara memeriksa
+
+1. Di grup, kirim: `halo, tolong jelaskan Termin I itu apa?` — jawaban
+   `[Agen bendahara] Termin I adalah 60% ...` harus langsung muncul
+   tanpa pesan "Pertanyaan diteruskan...".
+2. Cek `GET /audit` — harus ada `fast_path_answered` dengan
+   `matched: "termin_i"`, dan **tidak ada** `task_created` untuk pesan itu.
+3. Kirim pertanyaan lain, mis. `tolong jelaskan uji nila` — harus tetap
+   dibuat tugas `tanya` dan diteruskan ke Muse seperti V3.
+
+## Database persisten — Railway Volume (V4-5)
+
+**Masalah:** SQLite di Railway (`data/bridge.db` di filesystem service)
+hilang setiap redeploy, karena filesystem service bersifat ephemeral —
+tugas dan audit ikut hilang.
+
+**Solusi yang dipakai (V4): Railway Volume.** Tidak ada perubahan kode
+yang dibutuhkan selain yang sudah ada: `DATABASE_PATH` sudah didukung
+sejak MVP, direktori database selalu dibuat otomatis, dan file dokumen
+(V4-1) disimpan di bawah direktori yang sama (`<direktori-database>/files/`),
+jadi ikut persisten bersama volume.
+
+### Langkah manual di Railway (dilakukan Jeksen, belum dilakukan)
+
+1. Di Railway, buka service bridge > tab **Volumes** > **Add Volume**,
+   mount path: `/data`.
+2. Di service yang sama > **Variables**, set:
+   `DATABASE_PATH=/data/bridge.db`
+   (biarkan `DATABASE_URL` kosong — kalau `DATABASE_URL` berisi
+   `sqlite:///...`, nilainya yang dipakai sebagai path).
+3. **Redeploy** service. Setelah itu, cek `/health` — versi harus
+   `0.5.0-v4` — lalu buat satu tugas tes dan redeploy lagi: tugas harus
+   tetap ada di `GET /tasks`.
+4. Catatan: volume hanya bisa dipasang di satu service dan datanya tidak
+   ikut pindah kalau service dihapus. Cadangan berkala (unduh
+   `/data/bridge.db` atau ekspor audit) tetap disarankan.
+
+### Uji restart lokal (sudah dilakukan)
+
+Jalankan app dengan `DATABASE_PATH` yang sama, buat tugas, matikan app,
+nyalakan lagi: tugas tetap ada. Lihat laporan tes V4.
+
+### Langkah lanjutan (belum dibangun, dokumentasi saja)
+
+**PostgreSQL** sebagai pengganti SQLite belum diimplementasikan, supaya
+tidak setengah-setengah: seluruh akses database saat ini memakai
+`sqlite3` langsung (bukan ORM), jadi pindah ke Postgres butuh mengganti
+lapisan akses data (mis. SQLAlchemy + `psycopg`) dan menyesuaikan semua
+query (`?` → `%s`, `AUTOINCREMENT`, `ON CONFLICT`, dsb.), lalu set
+`DATABASE_URL=postgresql://...` dari plugin Postgres Railway. Itu
+pekerjaan tersendiri; Volume sudah cukup untuk V4 dan data tidak lagi
+hilang saat redeploy.
 
 ## Menambah Sekretaris / Teknis nanti
 
@@ -450,6 +588,21 @@ dan restart service. Tidak perlu mengubah kode.
   jawaban otomatis saat Muse mengirim hasil `done`, label
   `[Agen <peran>]`, idempotensi chat dan jawaban). Tanpa API LLM baru.
   Lihat "Chatting proyek lewat Muse (V3)" di atas.
+- [x] **Fast path kata kunci (V4-7)** — selesai di `0.5.0-v4`
+  (pertanyaan yang sering ditanyakan dijawab langsung bridge dari
+  `KNOWLEDGE.md`, tanpa Muse dan tanpa LLM; audit
+  `fast_path_answered`; kalau ragu tetap ke Muse). Lihat "Fast path
+  kata kunci (V4-7)" di atas.
+- [x] **Kirim dokumen dari Telegram (V4-1)** — selesai di `0.5.0-v4`
+  (perintah grup `/dokumen`, tugas type `dokumen`, upload file lewat
+  `POST /tasks/{id}/file` maks. 10 MB, hanya .pdf/.xlsx/.docx/.md,
+  kirim via `sendDocument` hanya setelah persetujuan manusia dengan
+  `action_type` `kirim_dokumen`, file lokal dihapus setelah terkirim).
+  Lihat "Kirim dokumen dari Telegram (V4-1)" di atas.
+- [x] **Database persisten lewat Railway Volume (V4-5)** — selesai di
+  `0.5.0-v4` (dukungan `DATABASE_PATH` + file dokumen di bawah direktori
+  yang sama; langkah mount volume didokumentasikan). Postgres belum
+  dibangun — lihat "Langkah lanjutan" di bagian volume.
 - [ ] **Kartu persetujuan di DM Telegram** — tombol Setujui / Ubah /
   Kembalikan di DM pejabat. Saat ini DM dipakai untuk chat V3;
   persetujuan sah saat ini hanya lewat `POST /approvals`.
@@ -462,8 +615,10 @@ dan restart service. Tidak perlu mengubah kode.
   ekspor dan memeriksa berkas bisa dibuka, sesuai blueprint.
 - [ ] **Pengingat rutin** — izin rutin (mis. pengingat Jumat) dan
   scheduler-nya, dengan pencabutan yang berlaku seketika.
-- [ ] **Pindah ke PostgreSQL** saat pindah dari MVP ke V1, supaya
-  data tidak hilang saat service Railway di-redeploy tanpa volume.
+- [ ] **Pindah ke PostgreSQL** — belum dibangun di V4 (sengaja, supaya
+  tidak setengah-setengah). Volume Railway sudah menyelesaikan hilangnya
+  data saat redeploy. Lihat "Langkah lanjutan" di "Database persisten —
+  Railway Volume (V4-5)".
 - [ ] **Jeda darurat lewat API** (`POST /admin/pause`) — saat ini
   jeda darurat dilakukan dengan mematikan service di Railway.
 - [ ] **Topik Telegram** — kirim pesan ke topik yang tepat
