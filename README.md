@@ -52,7 +52,8 @@ bagian "Menambah Sekretaris / Teknis" di bawah).
 
 | File | Isi |
 |---|---|
-| `main.py` | Aplikasi FastAPI + SQLite (`data/bridge.db`). 7 tabel: `officials`, `tasks`, `approvals`, `permissions`, `executions`, `audit_log`, `group_commands` (V1). |
+| `main.py` | Aplikasi FastAPI + SQLite (`data/bridge.db`). 8 tabel: `officials`, `tasks`, `approvals`, `permissions`, `executions`, `audit_log`, `group_commands` (V1), `chat_questions` (V3). |
+| `KNOWLEDGE.md` | Ringkasan pengetahuan proyek untuk Muse Ketua/Bendahara (di repo ini, lihat juga file yang sama di folder goal). |
 | `requirements.txt` | `fastapi`, `uvicorn`, `httpx` (untuk Telegram Bot API), `pydantic`. |
 | `railway.json` | Konfigurasi deploy Railway, healthcheck di `/health`. |
 | `Procfile` | Perintah start: `uvicorn main:app --host 0.0.0.0 --port $PORT`. |
@@ -66,11 +67,11 @@ bagian "Menambah Sekretaris / Teknis" di bawah).
 | `GET /health` | Cek hidup. Mengembalikan `version` dan `bots` (per peran, hanya `true`/`false` apakah tokennya disetel — nilai token tidak pernah dikembalikan). |
 | `POST /tasks` | Buat tugas baru (pengirim dan penerima harus peran aktif). |
 | `GET /tasks?to={role}&status=open` | Agen polling tugas untuk perannya. Header `X-API-Key` wajib jika `API_KEYS_JSON` disetel. |
-| `POST /tasks/{id}/result` | Agen menyerahkan hasil (`awaiting_approval` / `done` / `failed`). |
+| `POST /tasks/{id}/result` | Agen menyerahkan hasil (`awaiting_approval` / `done` / `failed`). V3: hasil chat (`type` `tanya`) dengan status `done` dikirim otomatis ke Telegram sebagai `[Agen <peran>] <jawaban>`, idempotent per `task_id`. |
 | `POST /approvals` | Pejabat menyetujui / menolak / mengembalikan. Memeriksa `telegram_user_id` cocok dengan peran, `payload_hash` cocok dengan tugas, dan `permission_ref` masih berlaku. Jika disetujui, eksekusi dicek idempotensinya dulu. |
 | `POST /permissions` | Buat izin `one_time` atau `routine`. |
 | `DELETE /permissions/{id}` | Cabut izin (baris tidak dihapus, hanya ditandai `revoked_at`). |
-| `POST /telegram/webhook` | Terima update Bot API. Abaikan pengirim tidak terdaftar dan chat selain grup resmi. V1: proses perintah grup (`/bantuan`, `/tugas`, `/status`, `/laporan`) dari pejabat aktif, dengan idempotensi per `telegram_message_id`. |
+| `POST /telegram/webhook` | Terima update Bot API. Abaikan pengirim tidak terdaftar dan chat selain grup resmi. V1: proses perintah grup (`/bantuan`, `/tugas`, `/status`, `/laporan`) dari pejabat aktif, dengan idempotensi per `telegram_message_id`. V3: proses `/tanya`, chat bebas soal proyek di grup (mention / balas bot / kata tanya / "?"), dan DM ke bot utama. |
 | `GET /audit?task_id={id}` | Lihat riwayat satu tugas (atau 100 entri terakhir). |
 
 ## Deploy ke Railway
@@ -343,6 +344,60 @@ perlu mengubah `API_KEYS_JSON` atau `GROUP_CHAT_ID`.
    bot utama, berarti token per peran belum disetel atau salah
    nama variabelnya — cek Railway Variables dan restart service.
 
+## Chatting proyek lewat Muse (V3)
+
+Mulai versi `0.4.0-v3`, pejabat bisa bertanya soal proyek dengan bahasa
+bebas, tanpa API LLM baru. Bridge meneruskan pertanyaan sebagai tugas
+chat (`type` `tanya`) ke Muse peran tujuan, Muse menjawab dari dokumen
+proyek, lalu bridge mengirim jawabannya otomatis ke Telegram.
+
+### Cara bertanya
+
+| Jalur | Cara | Peran tujuan |
+|---|---|---|
+| Grup | `/tanya <pertanyaan>` | Disebut di pertanyaan (`ketua` / `bendahara`), atau peran pengirim |
+| Grup | Mention bot, balas pesan bot, atau tulis pertanyaan (`halo`, `tolong`, `jelaskan`, `tanya`, `apa`, `berapa`, `bagaimana`, `kenapa`, `kapan`, `di mana`, atau mengandung `?`) | Sama seperti di atas |
+| DM ke bot utama | Kirim pesan apa saja (bukan perintah) | Peran pengirim sendiri (Dude -> Ketua, Jeksen -> Bendahara) |
+| DM ke bot utama | `/bantuan` | Daftar perintah, dikirim ke DM |
+
+Pesan biasa di grup yang tidak memanggil bot dan bukan pertanyaan
+tetap hanya dicatat sebagai `telegram_message_received`, tidak dijawab.
+
+### Alur dan aturan
+
+- Pertanyaan dibuat jadi tugas `T-XXXXXX` dengan `type` `tanya`.
+  Idempotensi per `(chat_id, telegram_message_id)` di tabel
+  `chat_questions`, jadi pengiriman ulang Telegram tidak membuat
+  tugas kedua.
+- Muse peran tujuan polling tugas itu seperti tugas biasa, menjawab
+  dari `Pengetahuan-Proyek-MINA-SIRKULAR.md` (RAB, RAK, Workplan,
+  Buku Kas), lalu mengirim hasil dengan status **`done`**
+  (bukan `awaiting_approval`).
+- Saat hasil `done` diterima, bridge langsung mengirim jawaban ke
+  chat asal sebagai `[Agen <peran>] <jawaban>`, lewat bot peran
+  tujuan, dan mencatat `chat_answer_sent` di audit. Pengiriman
+  idempotent per `task_id:chat_answer:<peran>` — jawaban yang sama
+  tidak dikirim dua kali.
+- Jawaban chat **baca-saja**: tidak boleh menyetujui, mengubah Buku
+  Kas, atau mengirim laporan resmi. Itu tetap lewat `/tugas` +
+  persetujuan manusia di Muse pejabat.
+- Jawaban harus dari dokumen proyek. Kalau datanya tidak ada, agen
+  menjawab tidak tercatat, jangan mengarang angka. Contoh yang sudah
+  terverifikasi: pengeluaran 23–30 Nov 2026 tercatat Rp 0.
+- DM ke bot per peran belum dipasang webhooknya; DM ke bot utama
+  yang dipakai dulu. DM **tidak pernah** menjadi persetujuan.
+
+### Cara memeriksa
+
+1. Cek `https://<domain-bridge>/health` — harus `"version": "0.4.0-v3"`.
+2. Di grup, kirim: `halo, tolong jelaskan Termin I itu apa?`
+   Bot harus membalas pengakuan diteruskan, lalu jawaban
+   `[Agen bendahara] ...` (atau `[Agen ketua]`, tergantung penyebutan).
+3. Di DM bot utama, kirim pertanyaan soal proyek — jawabannya harus
+   kembali ke DM yang sama.
+4. Cek `GET /audit?task_id=T-XXXXXX` — harus ada `chat_question_received`,
+   `result_submitted`, dan `chat_answer_sent`.
+
 ## Menambah Sekretaris / Teknis nanti
 
 Saat pejabatnya sudah ditunjuk (nama + @username + telegram_user_id):
@@ -389,11 +444,15 @@ dan restart service. Tidak perlu mengubah kode.
   (inbound satu bot utama, outbound bot per peran dengan fallback
   ke bot utama, `GET /health` menampilkan status `bots`).
   Lihat "Satu bot per peran (V2)" di atas.
+- [x] **Chatting proyek lewat Muse (V3)** — selesai di `0.4.0-v3`
+  (`/tanya`, chat bebas di grup dengan trigger mention / balas bot /
+  kata tanya / "?", DM ke bot utama, tugas chat `type` `tanya`,
+  jawaban otomatis saat Muse mengirim hasil `done`, label
+  `[Agen <peran>]`, idempotensi chat dan jawaban). Tanpa API LLM baru.
+  Lihat "Chatting proyek lewat Muse (V3)" di atas.
 - [ ] **Kartu persetujuan di DM Telegram** — tombol Setujui / Ubah /
-  Kembalikan di DM pejabat. Saat ini `POST /telegram/webhook`
-  hanya mencatat DM dan mengembalikan `todo:
-  dm_approval_card_not_implemented`. Persetujuan sah saat ini hanya
-  lewat `POST /approvals`.
+  Kembalikan di DM pejabat. Saat ini DM dipakai untuk chat V3;
+  persetujuan sah saat ini hanya lewat `POST /approvals`.
 - [ ] **Pencocokan nota terhadap RAB** — Agen Bendahara membaca
   RAB S04 (`UKS_INTI_RAB_RAK_Workplan_per_Termin_FINAL.xlsx`,
   total USD 4.266,75 / Rp 74.857.000, kurs Rp 17.544,25, Termin

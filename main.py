@@ -35,6 +35,25 @@ Bendahara), BUKAN dari akun pribadi pejabat (@r4ndy20 /
 PENERIMAAN perintah tetap lewat SATU bot utama (webhook yang sama),
 supaya satu perintah tidak diproses dua kali.
 
+V3 (0.4.0): chatting proyek lewat Muse, tanpa API LLM baru.
+- Grup: pesan biasa yang memanggil bot (mention / balas pesan bot),
+  diawali kata tanya (halo, tolong, jelaskan, tanya, apa, berapa,
+  bagaimana, kenapa, kapan, di mana), atau mengandung "?", atau
+  perintah /tanya, diteruskan sebagai tugas chat ke Muse peran
+  tujuan. Pesan biasa lainnya tetap hanya dicatat, tidak dijawab.
+- DM ke bot utama: pesan dari pejabat aktif diteruskan sebagai
+  tugas chat ke Muse perannya sendiri (Dude -> Ketua, Jeksen ->
+  Bendahara). DM ke bot per peran belum dipasang webhooknya;
+  DM ke bot utama yang dipakai dulu.
+- Jawaban chat HANYA boleh dari dokumen proyek (lihat
+  Pengetahuan-Proyek-MINA-SIRKULAR.md). Kalau datanya tidak ada,
+  jawab tidak tercatat, jangan mengarang.
+- Jawaban chat dikirim OTOMATIS saat Muse mengirim hasil dengan
+  status "done" (tanpa persetujuan manusia), karena sifatnya
+  baca-saja. Tugas biasa tetap butuh persetujuan lewat /approvals.
+  Jawaban diberi label "[Agen <peran>]" supaya jelas itu jawaban
+  agen, bukan pernyataan manusia pejabatnya.
+
 KEAMANAN:
   * Token bot Telegram HANYA dari env var. Bot utama:
     TELEGRAM_BOT_TOKEN. Bot per peran (V2, opsional):
@@ -97,7 +116,7 @@ except json.JSONDecodeError:
     API_KEYS = {}
 
 PROJECT_NAME = "MINA SIRKULAR berbasis BSF"
-VERSION = "0.3.0-v2"
+VERSION = "0.4.0-v3"
 
 # Peran MVP. Sekretaris dan Teknis sengaja non-aktif sampai
 # pejabatnya ditunjuk (nama + @username + telegram_user_id).
@@ -192,6 +211,13 @@ CREATE TABLE IF NOT EXISTS group_commands (
     command TEXT NOT NULL,
     task_id TEXT,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_questions (
+    chat_id INTEGER NOT NULL,
+    telegram_message_id INTEGER NOT NULL,
+    task_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, telegram_message_id)
 );
 """
 
@@ -336,6 +362,105 @@ def create_task_record(conn, from_role: str, to_role: str, type_: str,
     return task_id, phash
 
 
+# ---------------------------------------------------------------------------
+# Chat proyek V3
+# ---------------------------------------------------------------------------
+# Tugas chat memakai tabel tasks yang sama, dengan type "tanya".
+# context_refs menyimpan satu string JSON: {"chat_id": ..., 
+# "message_id": ..., "is_dm": true/false}. Jawaban dikirim ke chat_id
+# itu saat Muse mengirim hasil dengan status "done" (lihat
+# submit_result). Tugas chat TIDAK boleh mengubah data atau
+# menyetujui apa pun; sifatnya baca-saja dari dokumen proyek.
+
+CHAT_TRIGGERS = ("halo", "tolong", "jelaskan", "tanya", "apa ", "apa?",
+                 "berapa", "bagaimana", "kenapa", "kapan", "di mana",
+                 "dimana", "siapa", "bisakah", "bolehkah")
+
+
+def create_chat_task(conn, from_role: str, to_role: str, instruction: str,
+                     chat_id: int, message_id, is_dm: bool):
+    """Buat tugas chat V3 dan catat audit + idempotensi pesannya."""
+    payload = {"judul": instruction[:80], "chat": True,
+               "telegram_message_id": message_id,
+               "telegram_chat_id": chat_id, "is_dm": is_dm}
+    task_id, phash = create_task_record(
+        conn, from_role, to_role, "tanya", instruction, payload)
+    ctx = json.dumps({"chat_id": chat_id, "message_id": message_id,
+                      "is_dm": is_dm}, ensure_ascii=False)
+    conn.execute("UPDATE tasks SET context_refs = ? WHERE task_id = ?",
+                 (json.dumps([ctx], ensure_ascii=False), task_id))
+    if message_id is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_questions"
+            " (chat_id, telegram_message_id, task_id, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (chat_id, message_id, task_id,
+             datetime.now(timezone.utc).isoformat()),
+        )
+    return task_id, phash
+
+
+def chat_already_seen(conn, chat_id: int, message_id) -> dict | None:
+    if message_id is None:
+        return None
+    row = conn.execute(
+        "SELECT * FROM chat_questions WHERE chat_id = ?"
+        " AND telegram_message_id = ?",
+        (chat_id, message_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def chat_target_for(task: dict) -> dict | None:
+    """Ambil chat tujuan jawaban dari context_refs tugas chat."""
+    try:
+        refs = json.loads(task.get("context_refs") or "[]")
+        for item in refs:
+            data = json.loads(item) if isinstance(item, str) else item
+            if isinstance(data, dict) and "chat_id" in data:
+                return data
+    except Exception:
+        return None
+    return None
+
+
+def pick_chat_role(text: str, sender_role: str, reply_to: dict | None) -> str:
+    """Tentukan peran tujuan pertanyaan. Balasan ke pesan bot atau
+    penyebutan 'ketua' / 'bendahara' di teks menang atas default
+    (peran pengirim sendiri)."""
+    low = (text or "").lower()
+    if reply_to:
+        uname = ((reply_to.get("from") or {}).get("username") or "").lower()
+        if "ketua" in uname:
+            return "ketua"
+        if "bendahara" in uname:
+            return "bendahara"
+    if "ketua" in low:
+        return "ketua"
+    if "bendahara" in low:
+        return "bendahara"
+    return sender_role
+
+
+def is_chat_trigger(text: str, message: dict) -> bool:
+    """Apakah pesan biasa di grup layak diteruskan sebagai pertanyaan?
+    Syarat: dari pejabat aktif, dan salah satu: membalas pesan bot,
+    menyebut bot (entity mention), diawali kata tanya, atau mengandung '?'.
+    Pesan biasa lainnya tetap hanya dicatat."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    reply_to = message.get("reply_to_message") or {}
+    if isinstance(reply_to, dict) and (reply_to.get("from") or {}).get("is_bot"):
+        return True
+    for ent in message.get("entities") or []:
+        if isinstance(ent, dict) and ent.get("type") == "mention":
+            return True
+    if "?" in low:
+        return True
+    return low.startswith(CHAT_TRIGGERS)
+
+
 # Perintah grup V1. Persetujuan sengaja TIDAK ada di daftar ini:
 # tidak ada /setuju, /tolak, /approve, atau perintah persetujuan
 # lain di grup. Persetujuan hanya lewat POST /approvals dari
@@ -345,7 +470,14 @@ GROUP_HELP_TEXT = (
     "/tugas <peran> <instruksi> - buat tugas untuk peran lain\n"
     "/status <task_id> - lihat status tugas\n"
     "/laporan - Ketua minta rekap ke Bendahara\n"
+    "/tanya <pertanyaan> - tanya soal proyek ke Agen Ketua/Bendahara\n"
     "/bantuan - daftar perintah ini\n"
+    "\n"
+    "Chat bebas soal proyek (V3): mention bot, balas pesan bot, atau "
+    "tulis pertanyaan (mis. 'halo, tolong jelaskan Termin I') - "
+    "pertanyaan diteruskan ke Muse peran tujuan, jawabannya dikirim "
+    "di sini. Jawaban hanya dari dokumen proyek; kalau datanya tidak "
+    "ada, agen menjawab tidak tercatat.\n"
     "\n"
     "Balasan dikirim oleh bot peran pengirim (V2). "
     "Persetujuan TIDAK dilakukan di grup. Persetujuan hanya lewat "
@@ -526,7 +658,7 @@ def poll_tasks(to: str = Query(..., description="Peran agen yang polling"),
 
 
 @app.post("/tasks/{task_id}/result")
-def submit_result(task_id: str, body: TaskResult):
+async def submit_result(task_id: str, body: TaskResult):
     conn = get_conn()
     try:
         row = conn.execute(
@@ -536,13 +668,59 @@ def submit_result(task_id: str, body: TaskResult):
             raise HTTPException(status_code=404, detail="Tugas tidak ditemukan")
         if body.status not in ("awaiting_approval", "done", "failed"):
             raise HTTPException(status_code=400, detail="status hasil tidak valid")
+        task = dict(row)
         conn.execute(
             "UPDATE tasks SET result_text = ?, status = ? WHERE task_id = ?",
             (body.result_text, body.status, task_id),
         )
-        audit(conn, task_id, dict(row)["to_role"], "result_submitted",
+        audit(conn, task_id, task["to_role"], "result_submitted",
               {"status": body.status})
         conn.commit()
+        # V3: jawaban chat dikirim otomatis saat Muse mengirim hasil
+        # dengan status "done". Ini pengecualian yang disengaja untuk
+        # jawaban baca-saja; tugas biasa tetap menunggu persetujuan
+        # lewat /approvals dan TIDAK dikirim di sini.
+        if task.get("type") in ("tanya", "chat") and body.status == "done":
+            target = chat_target_for(task)
+            if not target:
+                return {"task_id": task_id, "status": body.status,
+                        "chat_sent": False, "reason": "no_chat_target"}
+            chat_id = target["chat_id"]
+            key = idempotency_key_for(task_id, "chat_answer", task["to_role"])
+            existing = conn.execute(
+                "SELECT * FROM executions WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+            if existing:
+                return {"task_id": task_id, "status": body.status,
+                        "chat_sent": True, "duplicate": True,
+                        "result": dict(existing)["result"]}
+            answer = (body.result_text or "").strip()
+            if len(answer) > 3900:
+                answer = answer[:3897] + "..."
+            text = f"[Agen {task['to_role']}] {answer}"
+            sent = await send_telegram_message(
+                chat_id, text, role=task["to_role"])
+            result = "sent" if sent else "telegram_unavailable_token_not_set"
+            telegram_message_id = None
+            if sent and isinstance(sent.get("result"), dict):
+                telegram_message_id = str(sent["result"].get("message_id"))
+            now = datetime.now(timezone.utc).isoformat()
+            execution_id = f"E-{uuid.uuid4().hex[:6].upper()}"
+            conn.execute(
+                "INSERT INTO executions (execution_id, task_id, idempotency_key,"
+                " permission_ref, result, telegram_message_id, executed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (execution_id, task_id, key, None, result,
+                 telegram_message_id, now),
+            )
+            audit(conn, task_id, task["to_role"], "chat_answer_sent",
+                  {"execution_id": execution_id, "idempotency_key": key,
+                   "result": result, "bot_role": bot_role_for(task["to_role"]),
+                   "chat_id": chat_id})
+            conn.commit()
+            return {"task_id": task_id, "status": body.status,
+                    "chat_sent": result == "sent", "result": result,
+                    "execution_id": execution_id}
         return {"task_id": task_id, "status": body.status}
     finally:
         conn.close()
@@ -760,17 +938,62 @@ async def telegram_webhook(request: Request):
                 conn.commit()
                 return {"ok": True, "ignored": "unregistered_sender"}
 
-        # TODO (V1): DM approval handling.
-        # Kartu persetujuan di DM (Setujui / Ubah / Kembalikan) belum
-        # diimplementasikan di skeleton ini. Saat ini DM hanya dicatat
-        # di audit log dan dibalas dengan pesan bahwa persetujuan
-        # dilakukan lewat API /approvals. Jangan menganggap DM di sini
-        # sebagai persetujuan yang sah.
+        # V3: DM ke bot utama. Pesan dari pejabat aktif diteruskan
+        # sebagai tugas chat ke Muse perannya sendiri (Dude -> Ketua,
+        # Jeksen -> Bendahara). DM TIDAK pernah menjadi persetujuan:
+        # persetujuan tetap lewat POST /approvals dari Muse pejabat.
+        # DM ke bot per peran belum dipasang webhooknya; DM ke bot
+        # utama yang dipakai dulu.
         if chat_type == "private":
-            audit(conn, None, "bridge", "dm_received_todo_approval_card",
-                  {"sender_id": sender_id, "text": text[:200]})
+            if not sender_official or not sender_official.get("active"):
+                audit(conn, None, "bridge", "telegram_ignored_inactive_sender",
+                      {"sender_id": sender_id, "chat_id": chat_id})
+                conn.commit()
+                return {"ok": True, "ignored": "inactive_sender"}
+            sender_role = sender_official["role"]
+            if text.strip().startswith("/"):
+                first, _, _rest = text.strip().partition(" ")
+                dm_cmd = first[1:].split("@")[0].lower()
+                if dm_cmd in ("bantuan", "help", "start"):
+                    await send_telegram_message(
+                        chat_id, GROUP_HELP_TEXT, role=sender_role)
+                    audit(conn, None, "bridge", "dm_help_sent",
+                          {"sender_role": sender_role, "sender_id": sender_id})
+                    conn.commit()
+                    return {"ok": True, "command": dm_cmd}
+                audit(conn, None, "bridge", "dm_command_unknown",
+                      {"command": dm_cmd, "sender_role": sender_role})
+                conn.commit()
+                await send_telegram_message(
+                    chat_id, "Perintah tidak dikenal di DM. Ketik /bantuan.",
+                    role=sender_role)
+                return {"ok": True, "ignored": "unknown_dm_command"}
+            if not text.strip():
+                audit(conn, None, "bridge", "dm_received_no_text",
+                      {"sender_id": sender_id})
+                conn.commit()
+                return {"ok": True, "ignored": "no_text"}
+            seen = chat_already_seen(conn, chat_id, message_id)
+            if seen:
+                audit(conn, seen.get("task_id"), "bridge",
+                      "chat_duplicate_ignored",
+                      {"telegram_message_id": message_id, "chat_id": chat_id})
+                conn.commit()
+                return {"ok": True, "duplicate": True}
+            task_id, _ = create_chat_task(
+                conn, sender_role, sender_role, text.strip(),
+                chat_id, message_id, True)
+            audit(conn, task_id, "bridge", "dm_chat_received",
+                  {"sender_role": sender_role, "sender_id": sender_id,
+                   "telegram_message_id": message_id,
+                   "bot_role": bot_role_for(sender_role)})
             conn.commit()
-            return {"ok": True, "todo": "dm_approval_card_not_implemented"}
+            await send_telegram_message(
+                chat_id,
+                f"Pertanyaanmu diteruskan ke Agen {sender_role}. "
+                "Jawabannya akan dikirim di sini setelah Muse menjawab.",
+                role=sender_role)
+            return {"ok": True, "chat": True, "task_id": task_id}
 
         # --- Perintah grup V1 -------------------------------------------
         # Hanya untuk pesan teks berawalan "/" di grup resmi, dari
@@ -866,6 +1089,25 @@ async def telegram_webhook(request: Request):
                                  f"{t['status']}")
                         if t.get("result_text"):
                             reply += f"\nHasil: {t['result_text'][:300]}"
+            elif command == "tanya":
+                if not args:
+                    reply = ("Format: /tanya <pertanyaan soal proyek>. Contoh: "
+                             "/tanya Jelaskan Termin I itu apa?")
+                else:
+                    to_role = pick_chat_role(
+                        args, sender_role, message.get("reply_to_message"))
+                    target = get_official(conn, to_role)
+                    if not target or not target["active"]:
+                        reply = (f"Peran {to_role} belum aktif / belum "
+                                 "ditunjuk, pertanyaan tidak diteruskan.")
+                    else:
+                        task_id, _ = create_chat_task(
+                            conn, sender_role, to_role, args,
+                            chat_id, message_id, False)
+                        event = "chat_question_received"
+                        reply = (f"Pertanyaan diteruskan ke Agen {to_role} "
+                                 f"({task_id}). Jawabannya akan dikirim di sini "
+                                 "setelah Muse menjawab.")
             elif command == "laporan":
                 if sender_role != "ketua":
                     reply = "Perintah /laporan hanya untuk Ketua di MVP ini."
@@ -912,6 +1154,50 @@ async def telegram_webhook(request: Request):
                 await send_telegram_message(
                     GROUP_CHAT_ID, reply, role=sender_role)
             return {"ok": True, "command": command, "task_id": task_id}
+
+        # --- Chat bebas soal proyek V3 ----------------------------------
+        # Pesan biasa di grup yang memanggil bot / diawali kata tanya /
+        # mengandung "?" diteruskan sebagai tugas chat ke Muse peran
+        # tujuan. Pesan biasa lainnya tetap hanya dicatat.
+        if (chat_type in ("group", "supergroup") and text.strip()
+                and not text.strip().startswith("/")
+                and sender_official and sender_official.get("active")
+                and is_chat_trigger(text, message)):
+            seen = chat_already_seen(conn, chat_id, message_id)
+            if seen:
+                audit(conn, seen.get("task_id"), "bridge",
+                      "chat_duplicate_ignored",
+                      {"telegram_message_id": message_id, "chat_id": chat_id})
+                conn.commit()
+                return {"ok": True, "duplicate": True}
+            sender_role = sender_official["role"]
+            to_role = pick_chat_role(
+                text, sender_role, message.get("reply_to_message"))
+            target = get_official(conn, to_role)
+            if not target or not target["active"]:
+                await send_telegram_message(
+                    GROUP_CHAT_ID,
+                    f"Peran {to_role} belum aktif / belum ditunjuk, "
+                    "pertanyaan tidak diteruskan.",
+                    role=sender_role)
+                audit(conn, None, "bridge", "chat_target_inactive",
+                      {"to_role": to_role, "sender_role": sender_role})
+                conn.commit()
+                return {"ok": True, "ignored": "inactive_target"}
+            task_id, _ = create_chat_task(
+                conn, sender_role, to_role, text.strip(),
+                chat_id, message_id, False)
+            audit(conn, task_id, "bridge", "chat_question_received",
+                  {"sender_role": sender_role, "sender_id": sender_id,
+                   "telegram_message_id": message_id,
+                   "bot_role": bot_role_for(to_role)})
+            conn.commit()
+            await send_telegram_message(
+                GROUP_CHAT_ID,
+                f"Pertanyaan diteruskan ke Agen {to_role} ({task_id}). "
+                "Jawabannya akan dikirim di sini setelah Muse menjawab.",
+                role=to_role)
+            return {"ok": True, "chat": True, "task_id": task_id}
 
         audit(conn, None, "bridge", "telegram_message_received",
               {"chat_id": chat_id, "sender_id": sender_id})
